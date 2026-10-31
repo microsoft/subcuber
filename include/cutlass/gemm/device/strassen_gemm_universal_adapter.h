@@ -781,6 +781,19 @@ public:
     return (ElementD*)((char*)get_presum_b_ptr(args, workspace) + get_presum_b_workspace_size(args));
   }
 
+  static auto get_presum_a_scale_ptr(Arguments const& args, void* workspace) {
+    using ElementBlockScale = typename CollectiveMainloop::ElementBlockScale;
+    size_t offset = get_presum_a_workspace_size(args) + get_presum_b_workspace_size(args) +
+      get_postsum_m_workspace_size(args) + 3 * get_grouped_gemm_index_size(args);
+    return reinterpret_cast<ElementBlockScale*>(static_cast<char*>(workspace) + offset);
+  }
+
+  static auto get_presum_b_scale_ptr(Arguments const& args, void* workspace) {
+    using ElementBlockScale = typename CollectiveMainloop::ElementBlockScale;
+    return reinterpret_cast<ElementBlockScale*>(reinterpret_cast<char*>(get_presum_a_scale_ptr(args, workspace)) +
+      get_presum_a_scale_workspace_size(args));
+  }
+
   /// Initializes GEMM state from arguments.
   Status
   initialize(
@@ -1921,6 +1934,9 @@ public:
   using ChildStrassenGemmM4 = StrassenGemmUniversalAdapter<StrassenGemmKernelsM4>;
   using ChildStrassenGemmM5 = StrassenGemmUniversalAdapter<StrassenGemmKernelsM5>;
   using ChildStrassenGemmM6 = StrassenGemmUniversalAdapter<StrassenGemmKernelsM6>;
+  using GemmKernel = typename ChildStrassenGemmM0::GemmKernel;
+  using CollectiveMainloop = typename ChildStrassenGemmM0::CollectiveMainloop;
+  using EpilogueOutputOp = typename ChildStrassenGemmM0::EpilogueOutputOp;
 
   /// Argument structure: User API
   using Arguments = typename ChildStrassenGemmM0::Arguments;
@@ -1951,6 +1967,14 @@ public:
 
 public:
   static constexpr size_t kChildWorkspaceAlignment = 32;
+
+  static auto get_presum_a_ptr(Arguments const& args, void* workspace) {
+    return ChildStrassenGemmM0::get_presum_a_ptr(args, workspace);
+  }
+
+  static auto get_presum_b_ptr(Arguments const& args, void* workspace) {
+    return ChildStrassenGemmM0::get_presum_b_ptr(args, workspace);
+  }
 
   static size_t align_child_workspace_size(size_t bytes) {
     return ((bytes + kChildWorkspaceAlignment - 1) / kChildWorkspaceAlignment) * kChildWorkspaceAlignment;
@@ -1986,10 +2010,15 @@ public:
                                                           StrideD stride_D,   ElementD* ptr_D,
                                                           StrideD stride_D2,  ElementD* ptr_D2,
                                                           int level_1_idx, bool halve_problem_size) { 
+    auto child_mainloop = args.mainloop;
+    child_mainloop.ptr_A = ptr_A;
+    child_mainloop.dA = stride_A;
+    child_mainloop.ptr_B = ptr_B;
+    child_mainloop.dB = stride_B;
     typename ChildGemm::Arguments args_child(
       args.mode,
       (halve_problem_size) ? args.get_half_problem_shape() : args.problem_shape,
-      {ptr_A, stride_A, ptr_B, stride_B},
+      child_mainloop,
       {{args.epilogue.thread.alpha, 0.0f}, (typename ChildGemm::ElementC const*)ptr_C, stride_C, ptr_D, stride_D, (typename ChildGemm::ElementC const*)ptr_C2, stride_C2, ptr_D2, stride_D2},
       args.hw_info
     );
@@ -1997,6 +2026,49 @@ public:
     args_child.scheduler.max_swizzle_size = args.scheduler.max_swizzle_size;
 
     return args_child;
+  }
+
+  template <typename ChildArguments>
+  static void set_child_scales(Arguments const& args, ChildArguments& child_args,
+                               int level_1_idx, void* workspace_m0) {
+    if constexpr (requires { child_args.mainloop.ptr_SFA; child_args.mainloop.ptr_SFB; }) {
+      using ScaleConfig = typename CollectiveMainloop::ScaleConfig;
+      using AllPresums = typename ChildStrassenGemmM0::StrassenGroups::Group0::AllPresums;
+      int halfM = cute::get<0>(args.problem_shape) / 2;
+      int halfN = cute::get<1>(args.problem_shape) / 2;
+      int halfK = cute::get<2>(args.problem_shape) / 2;
+      auto half_shape = cute::make_shape(halfM, halfN, halfK, 1);
+      auto layout_sfa = ScaleConfig::tile_atom_to_shape_SFA(half_shape);
+      auto layout_sfb = ScaleConfig::tile_atom_to_shape_SFB(half_shape);
+      if (level_1_idx == 1 || level_1_idx == 6) {
+        auto coord = cute::make_coord(level_1_idx == 6 ? halfM : 0, halfK, 0);
+        child_args.mainloop.ptr_SFA = args.mainloop.ptr_SFA + args.mainloop.layout_SFA(coord);
+        layout_sfa = cute::make_layout(cute::shape(layout_sfa), cute::stride(args.mainloop.layout_SFA));
+      } else {
+        auto presum = level_1_idx == 2 ? MmaStrassen::APresums::S2 :
+          level_1_idx == 3 ? MmaStrassen::APresums::A02 :
+          level_1_idx == 4 ? MmaStrassen::APresums::S1 : MmaStrassen::APresums::A1S2;
+        auto packed_layout = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(4 * halfM, halfN, halfK, 1));
+        child_args.mainloop.ptr_SFA = ChildStrassenGemmM0::get_presum_a_scale_ptr(args, workspace_m0) +
+          packed_layout(cute::make_coord(AllPresums::indexAPresum(presum) * halfM, 0, 0));
+        layout_sfa = cute::make_layout(cute::shape(layout_sfa), cute::stride(packed_layout));
+      }
+      if (level_1_idx == 1 || level_1_idx == 5) {
+        auto coord = cute::make_coord(level_1_idx == 5 ? halfN : 0, halfK, 0);
+        child_args.mainloop.ptr_SFB = args.mainloop.ptr_SFB + args.mainloop.layout_SFB(coord);
+        layout_sfb = cute::make_layout(cute::shape(layout_sfb), cute::stride(args.mainloop.layout_SFB));
+      } else {
+        auto presum = level_1_idx == 2 ? MmaStrassen::BPresums::S3 :
+          level_1_idx == 3 ? MmaStrassen::BPresums::B31 :
+          level_1_idx == 4 ? MmaStrassen::BPresums::B10 : MmaStrassen::BPresums::S3B2;
+        auto packed_layout = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(halfM, halfN, 4 * halfK, 1));
+        child_args.mainloop.ptr_SFB = ChildStrassenGemmM0::get_presum_b_scale_ptr(args, workspace_m0) +
+          packed_layout(cute::make_coord(0, AllPresums::indexBPresum(presum) * halfK, 0));
+        layout_sfb = cute::make_layout(cute::shape(layout_sfb), cute::stride(packed_layout));
+      }
+      child_args.mainloop.layout_SFA = layout_sfa;
+      child_args.mainloop.layout_SFB = layout_sfb;
+    }
   }
 
   /// Determines whether the GEMM can execute the given problem.
@@ -2162,7 +2234,7 @@ public:
     const int halfM = M/2;
     const int halfN = N/2;
     const int halfK = K/2;
-    const bool is_fp16 = std::is_same<ElementA, cutlass::half_t>::value || std::is_same<ElementA, cutlass::bfloat16_t>::value;//TODO:Fix this
+    const bool is_fp16 = std::is_same<ElementD, cutlass::half_t>::value || std::is_same<ElementD, cutlass::bfloat16_t>::value;//TODO:Fix this
 
     {
       //m1 = a1@b2
@@ -2174,6 +2246,7 @@ public:
         stride_m0l1, ptr_m0l1, stride_m0l1, nullptr,
         args.epilogue.dD, args.epilogue.ptr_D, args.epilogue.dD, nullptr,
         1, true);
+      set_child_scales(args, args_m1, 1, workspace_m0);
       args_m1.epilogue.thread.beta = 1;
 
       err = child_strassen_gemm_m1.initialize(args_m1, swizzles, (void*)workspace_m1, stream);
@@ -2196,6 +2269,7 @@ public:
                                                         (UseTMAReduce) ? args.epilogue.dD : stride_m0l1, ptr_m2l1,
                                                         stride_m0l1, nullptr,
                                                         2, true);
+                                        set_child_scales(args, args_m2, 2, workspace_m0);
       args_m2.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m2.initialize(args_m2, swizzles, workspace_m2, stream);
       if (err != Status::kSuccess) return err;
@@ -2222,6 +2296,7 @@ public:
                                                         (UseTMAReduce) ? args.epilogue.dD : stride_m3l1, ptr_m3l1,
                                                         stride_m3l1, nullptr,
                                                         3, true);
+                                        set_child_scales(args, args_m3, 3, workspace_m0);
       args_m3.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m3.initialize(args_m3, swizzles, workspace_m3, stream);
       if (err != Status::kSuccess) return err;
@@ -2249,6 +2324,7 @@ public:
                                                         args.epilogue.dD, ptr_D11,
                                                         (UseTMAReduce) ? args.epilogue.dD : stride_m4l1, ptr_m4l1,
                                                         4, true);
+                                        set_child_scales(args, args_m4, 4, workspace_m0);
       if (!UseTMAReduce) args_m4.epilogue.thread.beta = 1;
       printf("2183\n");
       err = child_strassen_gemm_m4.initialize(args_m4, swizzles, workspace_m4, stream);
@@ -2277,6 +2353,7 @@ public:
                                                         args.epilogue.dD, ptr_D01,
                                                         args.epilogue.dD, nullptr,
                                                         5, true);
+                                        set_child_scales(args, args_m5, 5, workspace_m0);
       if (!UseTMAReduce) args_m5.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m5.initialize(args_m5, swizzles, workspace_m5, stream);
       if (err != Status::kSuccess) return err;
@@ -2301,6 +2378,7 @@ public:
                                                         args.epilogue.dD, ptr_D10,
                                                         args.epilogue.dD, nullptr,
                                                         6, true);
+                                        set_child_scales(args, args_m6, 6, workspace_m0);
       args_m6.epilogue.thread.alpha = -1;
       args_m6.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m6.initialize(args_m6, swizzles, workspace_m6, stream);
