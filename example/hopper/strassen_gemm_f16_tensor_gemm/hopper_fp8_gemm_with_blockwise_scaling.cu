@@ -125,7 +125,7 @@ using         SubMatLayoutB = cutlass::layout::StrassenLayout;
 constexpr int AlignmentB  = 128 / cutlass::sizeof_bits<ElementB>::value;    // Memory access granularity/alignment of B matrix in units of elements (up to 16 bytes)
 
 // C/D matrix configuration
-using         ElementC    = TensorOpElem;                                // Element type for C matrix operand
+using         ElementC    = void;//TensorOpElem;                                // Element type for C matrix operand
 using         ElementD    = cutlass::half_t;                                // Element type for D matrix operand
 using         NonVoidElementC = cute::conditional_t<cute::is_void_v<ElementC>, ElementD, ElementC>;
 using         LayoutC     = cutlass::layout::RowMajor;                   // Layout type for C and D matrix operands
@@ -159,7 +159,7 @@ using EpilogueScheduleM2To6 = EpilogueScheduleM0;
 #elif defined(COOPERATIVE)
 using TileShapeM0           = Shape<_128,_128,_128>;                           // Threadblock-level tile size
 using TileShapeM2To6        = Shape<_128,_128,_128>;
-using ClusterShape        = Shape<_1,_2,_1>;                                // Shape of the threadblocks in a cluster
+using ClusterShape        = Shape<_2,_1,_1>;                                // Shape of the threadblocks in a cluster
 const uint StageCountTypeM0   = cute::is_void_v<ElementC> ? 6 : 5;          // Stage count maximized based on the tile size
 const uint StageCountTypeM2M6 = cute::is_void_v<ElementC> ? 5 : 5;
 const uint StageCountTypeM4M5 = cute::is_void_v<ElementC> ? 5 : 5;

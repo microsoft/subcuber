@@ -162,7 +162,7 @@ using EpilogueScheduleM2To6 = EpilogueScheduleM0;
 #elif defined(COOPERATIVE)
 using TileShapeM0           = Shape<_128,_128,_128>;                           // Threadblock-level tile size
 using TileShapeM2To6        = Shape<_128,_128,_128>;
-using ClusterShape        = Shape<_1,_2,_1>;                                // Shape of the threadblocks in a cluster
+using ClusterShape        = Shape<_2,_1,_1>;                                // Shape of the threadblocks in a cluster
 const uint StageCountTypeM0   = 5;
 const uint StageCountTypeM2M6 = cute::is_void_v<ElementC> ? 5 : 5;
 const uint StageCountTypeM4M5 = cute::is_void_v<ElementC> ? 5 : 5;
