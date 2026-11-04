@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cfloat>
+#include <cstdint>
+#include <type_traits>
 
 #include "cutlass/arch/memory.h"
 #include "cutlass/gemm/gemm.h"
@@ -9,6 +11,64 @@
 namespace cutlass {
 namespace gemm {
 namespace device {
+
+template <typename PresumGroup, typename GemmKernel0, uint kThreadCount>
+CUTLASS_GLOBAL
+__launch_bounds__(kThreadCount, 1)
+void compute_global_b_presums_vectorized(typename GemmKernel0::Params params, int problem_idx) {
+  using Element = typename GemmKernel0::ElementB;
+  using AllPresums = typename PresumGroup::AllPresums;
+  using Vector = Array<Element, 16 / sizeof(Element)>;
+  using ToCompute = NumericArrayConverter<float, Element, Vector::kElements>;
+  using ToOutput = NumericArrayConverter<Element, float, Vector::kElements>;
+  constexpr bool RowMajor = params.get_layout_B();
+  constexpr bool Packed = GemmKernel0::Mma::IsStrassenLayout;
+  int half_k = params.get_problem_shape_k(problem_idx) / 2;
+  int half_n = params.get_problem_shape_n(problem_idx) / 2;
+  size_t quarter_elements = size_t(half_k) * half_n;
+  size_t input_stride = params.get_stride_B(problem_idx) / (Packed ? 2 : 1);
+  size_t output_stride = params.get_stride_MB(problem_idx);
+  size_t input_quarter_stride = RowMajor ? size_t(half_k) * input_stride : size_t(half_n) * input_stride;
+  size_t output_quarter_stride = RowMajor ? size_t(half_k) * output_stride : size_t(half_n) * output_stride;
+  auto const* input = params.get_ptr_B(problem_idx);
+  auto* output = params.get_ptr_presum_B(problem_idx);
+  size_t block_index = blockIdx.x + size_t(blockIdx.y) * gridDim.x;
+  size_t grid_threads = size_t(gridDim.x) * gridDim.y * kThreadCount;
+  ToCompute to_compute;
+  ToOutput to_output;
+
+  for (size_t index = (block_index * kThreadCount + threadIdx.x) * Vector::kElements;
+       index < quarter_elements; index += grid_threads * Vector::kElements) {
+    size_t row = RowMajor ? index / half_n : index % half_k;
+    size_t column = RowMajor ? index % half_n : index / half_k;
+    size_t input_index = RowMajor ? row * input_stride + column : column * input_stride + row;
+    size_t output_index = RowMajor ? row * output_stride + column : column * output_stride + row;
+    size_t b1_offset = Packed ? input_quarter_stride : (RowMajor ? half_n : size_t(half_n) * input_stride);
+    size_t b2_offset = Packed ? 2 * input_quarter_stride : (RowMajor ? size_t(half_k) * input_stride : half_k);
+    size_t b3_offset = Packed ? 3 * input_quarter_stride : b1_offset + b2_offset;
+    Vector b0, b1, b2, b3;
+    arch::global_load<Vector, sizeof(Vector)>(b0, input + input_index, true);
+    arch::global_load<Vector, sizeof(Vector)>(b1, input + input_index + b1_offset, true);
+    arch::global_load<Vector, sizeof(Vector)>(b2, input + input_index + b2_offset, true);
+    arch::global_load<Vector, sizeof(Vector)>(b3, input + input_index + b3_offset, true);
+    auto compute_b0 = to_compute(b0);
+    auto compute_b1 = to_compute(b1);
+    auto compute_b2 = to_compute(b2);
+    auto compute_b3 = to_compute(b3);
+    auto b31 = compute_b3 - compute_b1;
+    auto b10 = compute_b1 - compute_b0;
+    auto s3 = b31 + compute_b0;
+    auto s3b2 = s3 - compute_b2;
+    arch::global_store<Vector, sizeof(Vector)>(to_output(b31), output + output_index +
+      AllPresums::indexBPresum(MmaStrassen::BPresums::B31) * output_quarter_stride, true);
+    arch::global_store<Vector, sizeof(Vector)>(to_output(b10), output + output_index +
+      AllPresums::indexBPresum(MmaStrassen::BPresums::B10) * output_quarter_stride, true);
+    arch::global_store<Vector, sizeof(Vector)>(to_output(s3), output + output_index +
+      AllPresums::indexBPresum(MmaStrassen::BPresums::S3) * output_quarter_stride, true);
+    arch::global_store<Vector, sizeof(Vector)>(to_output(s3b2), output + output_index +
+      AllPresums::indexBPresum(MmaStrassen::BPresums::S3B2) * output_quarter_stride, true);
+  }
+}
 
 template <typename Element>
 CUTLASS_GLOBAL
@@ -489,6 +549,38 @@ void KernelPresumGlobalCompute(typename GemmKernel0::Params params, int problem_
       }
     }
   }
+}
+
+template <typename PresumGroup, typename GemmKernel0, uint kThreadCount>
+CUTLASS_HOST
+void launch_global_presum(typename GemmKernel0::Params params, int problem_idx, dim3 grid, cudaStream_t stream = nullptr) {
+  using ElementA = typename GemmKernel0::ElementA;
+  using ElementB = typename GemmKernel0::ElementB;
+  using AllPresums = typename PresumGroup::AllPresums;
+  constexpr bool FullGlobalB = !AllPresums::computeAnyAPresum(PresumGlobalKernel) &&
+    AllPresums::doesComputeB(MmaStrassen::BPresums::B31, PresumGlobalKernel) &&
+    AllPresums::doesComputeB(MmaStrassen::BPresums::B10, PresumGlobalKernel) &&
+    AllPresums::doesComputeB(MmaStrassen::BPresums::S3, PresumGlobalKernel) &&
+    AllPresums::doesComputeB(MmaStrassen::BPresums::S3B2, PresumGlobalKernel);
+  if constexpr (FullGlobalB && (std::is_same_v<ElementB, half_t> || std::is_same_v<ElementB, bfloat16_t>) &&
+                std::is_same_v<ElementA, ElementB> &&
+                std::is_same_v<typename GemmKernel0::Mma::PresumComputeType, float> &&
+                !requires { params.mainloop.ptr_SFB; params.mainloop.layout_SFB; }) {
+    constexpr int VectorElements = 16 / sizeof(ElementB);
+    int contiguous_elements = params.get_layout_B() ? params.get_problem_shape_n(problem_idx) / 2 :
+                                                     params.get_problem_shape_k(problem_idx) / 2;
+    if (contiguous_elements % VectorElements == 0 &&
+        params.get_stride_B(problem_idx) % (VectorElements * (GemmKernel0::Mma::IsStrassenLayout ? 2 : 1)) == 0 &&
+        params.get_stride_MB(problem_idx) % VectorElements == 0 &&
+        reinterpret_cast<uintptr_t>(params.get_ptr_B(problem_idx)) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(params.get_ptr_presum_B(problem_idx)) % 16 == 0) {
+      compute_global_b_presums_vectorized<PresumGroup, GemmKernel0, kThreadCount>
+        <<<grid, kThreadCount, 0, stream>>>(params, problem_idx);
+      return;
+    }
+  }
+  KernelPresumGlobalCompute<PresumGroup, GemmKernel0, kThreadCount>
+    <<<grid, kThreadCount, 0, stream>>>(params, problem_idx);
 }
 }
 }
