@@ -16,7 +16,29 @@ COMPILER = /usr/local/cuda/bin/nvcc
 CXXFLAGS = $(NVCC_FLAGS)
 
 # Targets
-all: strassen_winograd_presum4_hopper_f16_tensorop_gemm_pingpong strassen_winograd_presum4_hopper_f16_tensorop_gemm_cooperative strassen_winograd_presum4_hopper_f16_tensorop_gemm_level_2_cooperative strassen_winograd_presum4_hopper_grouped_gemm_pingpong strassen_winograd_presum4_hopper_grouped_gemm_cooperative
+all: strassen_winograd_presum4_hopper_f16_tensorop_gemm_pingpong \
+	strassen_winograd_presum4_hopper_f16_tensorop_gemm_cooperative \
+	strassen_winograd_presum4_hopper_f16_tensorop_gemm_cooperative_pingpong \
+	strassen_winograd_presum4_hopper_f16_tensorop_gemm_level_2_cooperative \
+	strassen_winograd_presum4_hopper_f16_tensorop_gemm_level_2_pingpong \
+	strassen_winograd_presum4_hopper_f16_tensorop_gemm_level_2_cooperative_pingpong \
+	strassen_winograd_presum4_hopper_bf16_tensorop_gemm_pingpong \
+	strassen_winograd_presum4_hopper_bf16_tensorop_gemm_cooperative \
+	strassen_winograd_presum4_hopper_bf16_tensorop_gemm_cooperative_pingpong \
+	strassen_winograd_presum4_hopper_bf16_tensorop_gemm_level_2_cooperative \
+	strassen_winograd_presum4_hopper_bf16_tensorop_gemm_level_2_pingpong \
+	strassen_winograd_presum4_hopper_bf16_tensorop_gemm_level_2_cooperative_pingpong \
+	strassen_winograd_presum4_hopper_fp8_tensorop_gemm_cooperative \
+	strassen_winograd_presum4_hopper_fp8_tensorop_gemm_level_2_cooperative \
+	strassen_winograd_presum4_hopper_grouped_gemm_pingpong \
+	strassen_winograd_presum4_hopper_grouped_gemm_cooperative \
+	strassen_winograd_presum4_hopper_moe_gemm_pingpong \
+	strassen_winograd_presum4_hopper_moe_gemm_cooperative \
+	strassen_winograd_presum4_hopper_moe_gemm_cooperative_pingpong \
+	strassen_winograd_presum4_hopper_moe_gemm_pingpong_strassen \
+	strassen_winograd_presum4_hopper_moe_gemm_cooperative_strassen \
+	strassen_winograd_presum4_hopper_moe_gemm_cooperative_pingpong_strassen \
+	cublas_fp16_gemm_bench
 
 strassen_winograd_presum4_hopper_f16_tensorop_gemm_pingpong: hopper_f16_tensorop_gemm.cu
 	$(COMPILER) $(CXXFLAGS_COMMON) $(CXXFLAGS) $< $(INCLUDES) $(STRASSEN_CUTLASS) -o $@ $(CUDA_LIBS) -DSTRASSEN_FOUR_PRESUM_LEVEL1 -DPINGPONG -DTENSOROP_ELEM_FP16
@@ -54,6 +76,11 @@ strassen_winograd_presum4_hopper_bf16_tensorop_gemm_level_2_pingpong: hopper_f16
 strassen_winograd_presum4_hopper_bf16_tensorop_gemm_level_2_cooperative_pingpong: hopper_f16_tensorop_gemm_level_2.cu
 	$(COMPILER) $(CXXFLAGS_COMMON) $(CXXFLAGS) $< $(INCLUDES) $(STRASSEN_CUTLASS) -o $@ $(CUDA_LIBS) -DSTRASSEN_FOUR_PRESUM_LEVEL1 -DCOOPERATIVE_PINGPONG -DTENSOROP_ELEM_BF16
 
+strassen_winograd_presum4_hopper_fp8_tensorop_gemm_cooperative: hopper_fp8_gemm_with_blockwise_scaling.cu
+	$(COMPILER) $(CXXFLAGS_COMMON) $(CXXFLAGS) -Xcompiler=-fopenmp $< $(INCLUDES) $(STRASSEN_CUTLASS) -o $@ $(CUDA_LIBS) -DSTRASSEN_FOUR_PRESUM_LEVEL1 -DCOOPERATIVE -DTENSOROP_ELEM_FP16
+
+strassen_winograd_presum4_hopper_fp8_tensorop_gemm_level_2_cooperative: hopper_fp8_gemm_with_blockwise_scaling_level_2.cu
+	$(COMPILER) $(CXXFLAGS_COMMON) $(CXXFLAGS) -Xcompiler=-fopenmp $< $(INCLUDES) $(STRASSEN_CUTLASS) -o $@ $(CUDA_LIBS) -lcublas -DSTRASSEN_FOUR_PRESUM_LEVEL1 -DCOOPERATIVE -DTENSOROP_ELEM_FP16
 
 strassen_winograd_presum4_hopper_grouped_gemm_pingpong: hopper_grouped_gemm.cu
 	$(COMPILER) $(CXXFLAGS_COMMON) $(CXXFLAGS) $< $(INCLUDES) $(STRASSEN_CUTLASS) -o $@ $(CUDA_LIBS) -DSTRASSEN_FOUR_PRESUM_LEVEL1 -DPINGPONG -DGROUPED
@@ -79,7 +106,7 @@ strassen_winograd_presum4_hopper_moe_gemm_cooperative_strassen: hopper_grouped_g
 strassen_winograd_presum4_hopper_moe_gemm_cooperative_pingpong_strassen: hopper_grouped_gemm.cu
 	$(COMPILER) $(CXXFLAGS_COMMON) $(CXXFLAGS) $< $(INCLUDES) $(STRASSEN_CUTLASS) -o $@ $(CUDA_LIBS) -DSTRASSEN_FOUR_PRESUM_LEVEL1 -DCOOPERATIVE_PINGPONG -DMOE -DSTRASSEN_LAYOUT
 
-cublas_fp16_gemm_bench: cublas_fp16_gemm_bench.cu
+cublas_fp16_gemm_bench: ../../cublas/cublas_fp16_gemm_bench.cu
 	$(COMPILER) $(CXXFLAGS_COMMON) $(CXXFLAGS) $< -o $@ -lcublas -lcublasLt -lcudart
 
 # Clean up generated files

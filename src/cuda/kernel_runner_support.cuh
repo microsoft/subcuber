@@ -1,17 +1,25 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
 
 #include <cuda_runtime.h>
 
+#include "cutlass/arch/arch.h"
 #include "cutlass/cutlass.h"
 #include "cutlass/kernel_hardware_info.h"
 #include "cutlass/gemm/gemm.h"
+#include "cutlass/layout/strassen_layout.hpp"
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/device_memory.h"
 #include "cutlass/util/packed_stride.hpp"
+#include "cutlass/util/reference/host/tensor_fill.h"
 
 struct KernelRunnerBuffers {
   void const *a;
@@ -21,6 +29,32 @@ struct KernelRunnerBuffers {
 };
 
 constexpr int kKernelRunnerMaxStreams = 49;
+inline thread_local int kKernelRunnerLastSwizzle = 0;
+inline thread_local std::string kKernelRunnerLastSwizzleLabel;
+inline thread_local int kKernelRunnerSwizzleSleepSeconds = 0;
+
+inline void kernel_runner_reset_last_swizzle() {
+  kKernelRunnerLastSwizzle = 0;
+  kKernelRunnerLastSwizzleLabel.clear();
+}
+
+inline int kernel_runner_last_swizzle() {
+  return kKernelRunnerLastSwizzle;
+}
+
+inline std::string const &kernel_runner_last_swizzle_label() {
+  return kKernelRunnerLastSwizzleLabel;
+}
+
+inline void kernel_runner_set_swizzle_sleep_seconds(int sleep_seconds) {
+  kKernelRunnerSwizzleSleepSeconds = std::max(0, sleep_seconds);
+}
+
+inline void kernel_runner_sleep_before_swizzle_candidate(int candidate_index) {
+  if (candidate_index > 0 && kKernelRunnerSwizzleSleepSeconds > 0) {
+    std::this_thread::sleep_for(std::chrono::seconds(kKernelRunnerSwizzleSleepSeconds));
+  }
+}
 
 inline cudaError_t kernel_runner_create_streams(cudaStream_t *streams, int num_streams) {
   for (int i = 0; i < num_streams; ++i) {
@@ -35,6 +69,31 @@ inline cudaError_t kernel_runner_create_streams(cudaStream_t *streams, int num_s
   return cudaSuccess;
 }
 
+template <typename Kernel>
+constexpr bool kernel_runner_kernel_uses_uniform_swizzles() {
+  if constexpr (requires {
+                  typename Kernel::SubmatrixLayoutA;
+                  typename Kernel::SubmatrixLayoutB;
+                }) {
+    return cute::is_same_v<typename Kernel::SubmatrixLayoutA,
+                           cutlass::layout::StrassenLayout> &&
+           cute::is_same_v<typename Kernel::SubmatrixLayoutB,
+                           cutlass::layout::StrassenLayout>;
+  } else {
+    return requires { typename Kernel::ChildStrassenGemmM0; };
+  }
+}
+
+template <typename Gemm>
+constexpr bool kernel_runner_uses_uniform_swizzles() {
+  if constexpr (requires { typename Gemm::StrassenGemmKernel; }) {
+    return kernel_runner_kernel_uses_uniform_swizzles<
+        typename Gemm::StrassenGemmKernel>();
+  } else {
+    return kernel_runner_kernel_uses_uniform_swizzles<Gemm>();
+  }
+}
+
 inline void kernel_runner_destroy_streams(cudaStream_t *streams, int num_streams) {
   for (int i = 0; i < num_streams; ++i) {
     cudaStreamDestroy(streams[i]);
@@ -43,6 +102,196 @@ inline void kernel_runner_destroy_streams(cudaStream_t *streams, int num_streams
 
 inline int kernel_runner_status_to_error(cutlass::Status status) {
   return status == cutlass::Status::kSuccess ? 0 : static_cast<int>(status);
+}
+
+template <typename Gemm, typename Arguments>
+int kernel_runner_tune_swizzle(Arguments &args, int warmup_iterations, int iterations,
+                               cudaStream_t *streams, int num_streams, float *avg_ms) {
+  kernel_runner_reset_last_swizzle();
+  constexpr int swizzles[] = {1, 2, 4};
+  constexpr int swizzle_count = sizeof(swizzles) / sizeof(swizzles[0]);
+  float runtimes[swizzle_count] = {};
+  int best_index = -1;
+  int last_error = kernel_runner_status_to_error(cutlass::Status::kErrorInvalidProblem);
+  cudaStream_t timing_stream = streams == nullptr || num_streams == 0 ? nullptr : streams[0];
+
+  for (int index = 0; index < swizzle_count; ++index) {
+    args.scheduler.max_swizzle_size = swizzles[index];
+    cutlass::Status status = Gemm::can_implement(args);
+    if (status != cutlass::Status::kSuccess) {
+      last_error = kernel_runner_status_to_error(status);
+      continue;
+    }
+    kernel_runner_sleep_before_swizzle_candidate(index);
+
+    cutlass::device_memory::allocation<unsigned char> workspace(Gemm::get_workspace_size(args));
+    Gemm gemm;
+    status = gemm.initialize(args, workspace.get(), timing_stream);
+    if (status != cutlass::Status::kSuccess) {
+      last_error = kernel_runner_status_to_error(status);
+      continue;
+    }
+
+    for (int iteration = 0; iteration < warmup_iterations; ++iteration) {
+      status = gemm.run(streams, num_streams);
+      if (status != cutlass::Status::kSuccess) {
+        last_error = kernel_runner_status_to_error(status);
+        break;
+      }
+    }
+    if (status != cutlass::Status::kSuccess) {
+      continue;
+    }
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+      return static_cast<int>(err);
+    }
+
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    err = cudaEventCreate(&start);
+    if (err == cudaSuccess) err = cudaEventCreate(&stop);
+    if (err == cudaSuccess) err = cudaEventRecord(start, timing_stream);
+    if (err == cudaSuccess) {
+      for (int iteration = 0; iteration < iterations; ++iteration) {
+        status = gemm.run(streams, num_streams);
+        if (status != cutlass::Status::kSuccess) {
+          last_error = kernel_runner_status_to_error(status);
+          break;
+        }
+      }
+    }
+    if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
+      err = cudaEventRecord(stop, timing_stream);
+    }
+    if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
+      err = cudaEventSynchronize(stop);
+    }
+    if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
+      float elapsed_ms = 0.0f;
+      err = cudaEventElapsedTime(&elapsed_ms, start, stop);
+      runtimes[index] = elapsed_ms / float(iterations);
+    }
+    if (start != nullptr) cudaEventDestroy(start);
+    if (stop != nullptr) cudaEventDestroy(stop);
+    if (err != cudaSuccess) {
+      return static_cast<int>(err);
+    }
+    if (status != cutlass::Status::kSuccess) {
+      continue;
+    }
+    if (best_index < 0 || runtimes[index] < runtimes[best_index]) {
+      best_index = index;
+    }
+  }
+
+  if (best_index < 0) {
+    return last_error;
+  }
+  kKernelRunnerLastSwizzle = swizzles[best_index];
+  kKernelRunnerLastSwizzleLabel = std::to_string(swizzles[best_index]);
+  *avg_ms = runtimes[best_index];
+  return 0;
+}
+
+template <typename Gemm, typename Arguments>
+int kernel_runner_tune_swizzle_array(Arguments &args, int warmup_iterations, int iterations,
+                                     cudaStream_t *streams, int num_streams, float *avg_ms) {
+  kernel_runner_reset_last_swizzle();
+  constexpr int candidates[] = {1, 2, 4};
+  constexpr int candidate_count = sizeof(candidates) / sizeof(candidates[0]);
+  constexpr bool uniform_swizzles = kernel_runner_uses_uniform_swizzles<Gemm>();
+  float runtimes[candidate_count] = {};
+  int best_index = -1;
+  int last_error = kernel_runner_status_to_error(cutlass::Status::kErrorInvalidProblem);
+  cudaStream_t timing_stream = streams == nullptr || num_streams == 0 ? nullptr : streams[0];
+
+  for (int index = 0; index < candidate_count; ++index) {
+    int child_swizzle = uniform_swizzles ? candidates[index] : std::max(1, candidates[index] / 2);
+    int swizzles[7] = {
+        candidates[index], candidates[index], child_swizzle, child_swizzle,
+        child_swizzle, child_swizzle, child_swizzle};
+    cutlass::Status status = Gemm::can_implement(args);
+    if (status != cutlass::Status::kSuccess) {
+      last_error = kernel_runner_status_to_error(status);
+      continue;
+    }
+    kernel_runner_sleep_before_swizzle_candidate(index);
+
+    cutlass::device_memory::allocation<unsigned char> workspace(Gemm::get_workspace_size(args));
+    Gemm gemm;
+    status = gemm.initialize(args, swizzles, workspace.get());
+    if (status != cutlass::Status::kSuccess) {
+      last_error = kernel_runner_status_to_error(status);
+      continue;
+    }
+
+    for (int iteration = 0; iteration < warmup_iterations; ++iteration) {
+      status = gemm.run(streams, num_streams);
+      if (status != cutlass::Status::kSuccess) {
+        last_error = kernel_runner_status_to_error(status);
+        break;
+      }
+    }
+    if (status != cutlass::Status::kSuccess) {
+      continue;
+    }
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+      return static_cast<int>(err);
+    }
+
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    err = cudaEventCreate(&start);
+    if (err == cudaSuccess) err = cudaEventCreate(&stop);
+    if (err == cudaSuccess) err = cudaEventRecord(start, timing_stream);
+    if (err == cudaSuccess) {
+      for (int iteration = 0; iteration < iterations; ++iteration) {
+        status = gemm.run(streams, num_streams);
+        if (status != cutlass::Status::kSuccess) {
+          last_error = kernel_runner_status_to_error(status);
+          break;
+        }
+      }
+    }
+    if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
+      err = cudaEventRecord(stop, timing_stream);
+    }
+    if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
+      err = cudaEventSynchronize(stop);
+    }
+    if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
+      float elapsed_ms = 0.0f;
+      err = cudaEventElapsedTime(&elapsed_ms, start, stop);
+      runtimes[index] = elapsed_ms / float(iterations);
+    }
+    if (start != nullptr) cudaEventDestroy(start);
+    if (stop != nullptr) cudaEventDestroy(stop);
+    if (err != cudaSuccess) {
+      return static_cast<int>(err);
+    }
+    if (status != cutlass::Status::kSuccess) {
+      continue;
+    }
+    if (best_index < 0 || runtimes[index] < runtimes[best_index]) {
+      best_index = index;
+    }
+  }
+
+  if (best_index < 0) {
+    return last_error;
+  }
+  kKernelRunnerLastSwizzle = candidates[best_index];
+  int child_swizzle = uniform_swizzles ? candidates[best_index] :
+                                         std::max(1, candidates[best_index] / 2);
+  kKernelRunnerLastSwizzleLabel.clear();
+  for (int index = 0; index < 7; ++index) {
+    if (index > 0) kKernelRunnerLastSwizzleLabel += ',';
+    kKernelRunnerLastSwizzleLabel += std::to_string(index < 2 ? candidates[best_index] : child_swizzle);
+  }
+  *avg_ms = runtimes[best_index];
+  return 0;
 }
 
 template <typename Gemm>
@@ -297,6 +546,19 @@ int kernel_runner_run_gemm_cutlass2(KernelRunnerBuffers buffers, int m, int n, i
   return 0;
 }
 
+template <typename Kernel>
+constexpr auto kernel_runner_raster_order() {
+  using RasterOrderOptions = typename Kernel::TileScheduler::RasterOrderOptions;
+  if constexpr (std::is_same_v<typename Kernel::ArchTag, cutlass::arch::Sm90> &&
+                requires { typename Kernel::ClusterShape; }) {
+    if constexpr (cute::size<0>(typename Kernel::ClusterShape{}) == 1 &&
+                  cute::size<1>(typename Kernel::ClusterShape{}) == 2) {
+      return RasterOrderOptions::AlongM;
+    }
+  }
+  return RasterOrderOptions::AlongN;
+}
+
 template <typename Gemm>
 int kernel_runner_run_cutlass3(KernelRunnerBuffers buffers, int m, int n, int k,
                                int warmup_iterations, int iterations,
@@ -345,102 +607,70 @@ int kernel_runner_run_cutlass3(KernelRunnerBuffers buffers, int m, int n, int k,
         reinterpret_cast<ElementD *>(buffers.d), stride_d},
       hw_info);
 
-  args.scheduler.raster_order = RasterOrderOptions::AlongN;
-
-  cutlass::Status status = Gemm::can_implement(args);
-  if (status != cutlass::Status::kSuccess) {
-    return kernel_runner_status_to_error(status);
-  }
-
-  size_t workspace_size = Gemm::get_workspace_size(args);
-  cutlass::device_memory::allocation<unsigned char> workspace(workspace_size);
-
+  args.scheduler.raster_order = kernel_runner_raster_order<Kernel>();
   num_streams = std::max(1, std::min(num_streams, kKernelRunnerMaxStreams));
-  cudaError_t err = cudaSuccess;
+  return kernel_runner_tune_swizzle_array<Gemm>(
+      args, warmup_iterations, iterations, streams, num_streams, avg_ms);
+}
 
-  int swizzles[7] = {2, 2, 1, 1, 1, 1, 1};
-  Gemm gemm;
-  status = gemm.initialize(args, swizzles, workspace.get());
-  if (status != cutlass::Status::kSuccess) {
-    return kernel_runner_status_to_error(status);
-  }
+template <typename Gemm, typename ScaleConfig>
+int kernel_runner_run_fp8_blockwise_cutlass3(
+    KernelRunnerBuffers buffers, int m, int n, int k,
+    int warmup_iterations, int iterations, cudaStream_t *streams,
+    int num_streams, int, float *avg_ms) {
+  using Kernel = typename Gemm::GemmKernel;
+  using ElementA = typename Gemm::ElementA;
+  using ElementB = typename Gemm::ElementB;
+  using ElementD = typename Gemm::ElementD;
+  using StrideA = typename Gemm::StrideA;
+  using StrideB = typename Gemm::StrideB;
+  using StrideC = typename Gemm::StrideC;
+  using StrideD = typename Gemm::StrideD;
+  constexpr int scale_n = Gemm::CollectiveMainloop::ScaleGranularityN;
+  constexpr int scale_k = Gemm::CollectiveMainloop::ScaleGranularityK;
 
-  for (int i = 0; i < warmup_iterations; ++i) {
-    status = gemm.run(streams, num_streams);
-    if (num_streams > 1) {
-      err = cudaDeviceSynchronize();
-      if (err != cudaSuccess) {
-        return static_cast<int>(err);
-      }
-    }
-    if (status != cutlass::Status::kSuccess) {
-      return kernel_runner_status_to_error(status);
-    }
-  }
-  err = cudaDeviceSynchronize();
-  if (err != cudaSuccess) {
-    return static_cast<int>(err);
-  }
-
-  cudaEvent_t start, stop;
-  err = cudaEventCreate(&start);
-  if (err != cudaSuccess) {
-    return static_cast<int>(err);
-  }
-  err = cudaEventCreate(&stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    return static_cast<int>(err);
+  if (m < 2 * int(cute::size<0>(typename Kernel::TileShape{})) ||
+      n < 2 * int(cute::size<1>(typename Kernel::TileShape{})) ||
+      k < 2 * int(cute::size<2>(typename Kernel::TileShape{})) ||
+      m % 2 || n % (2 * scale_n) || k % (2 * scale_k)) {
+    return kernel_runner_status_to_error(cutlass::Status::kErrorInvalidProblem);
   }
 
-  err = cudaEventRecord(start);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
+  auto problem_shape = cute::make_shape(m, n, k, 1);
+  auto layout_sfa = ScaleConfig::tile_atom_to_shape_SFA(problem_shape);
+  auto layout_sfb = ScaleConfig::tile_atom_to_shape_SFB(problem_shape);
+  std::vector<float> host_scale_a(cute::size(cute::filter_zeros(layout_sfa)));
+  std::vector<float> host_scale_b(cute::size(cute::filter_zeros(layout_sfb)));
+  cutlass::reference::host::BlockFillRandomUniform(
+      host_scale_a.data(), host_scale_a.size(), 2025, 4.0, -4.0);
+  cutlass::reference::host::BlockFillRandomUniform(
+      host_scale_b.data(), host_scale_b.size(), 2026, 4.0, -4.0);
+  cutlass::device_memory::allocation<float> scale_a(host_scale_a.size());
+  cutlass::device_memory::allocation<float> scale_b(host_scale_b.size());
+  cudaError_t err = cudaMemcpy(scale_a.get(), host_scale_a.data(),
+                              host_scale_a.size() * sizeof(float), cudaMemcpyHostToDevice);
+  if (err == cudaSuccess) {
+    err = cudaMemcpy(scale_b.get(), host_scale_b.data(),
+                     host_scale_b.size() * sizeof(float), cudaMemcpyHostToDevice);
   }
-
-  for (int i = 0; i < iterations; ++i) {
-    status = gemm.run(streams, num_streams);
-    if (num_streams > 1) {
-      err = cudaDeviceSynchronize();
-      if (err != cudaSuccess) {
-        cudaEventDestroy(start);
-        cudaEventDestroy(stop);
-        return static_cast<int>(err);
-      }
-    }
-    if (status != cutlass::Status::kSuccess) {
-      cudaEventDestroy(start);
-      cudaEventDestroy(stop);
-      return kernel_runner_status_to_error(status);
-    }
-  }
-
-  err = cudaEventRecord(stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
-  }
-  err = cudaEventSynchronize(stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
-  }
-  float elapsed_ms = 0.0f;
-  err = cudaEventElapsedTime(&elapsed_ms, start, stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
-  }
-  *avg_ms = elapsed_ms / float(iterations);
-
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
-  return 0;
+  int device_id = 0;
+  if (err == cudaSuccess) err = cudaGetDevice(&device_id);
+  if (err != cudaSuccess) return static_cast<int>(err);
+  auto hw_info = cutlass::KernelHardwareInfo::make_kernel_hardware_info<Kernel>(device_id);
+  StrideA stride_a = cutlass::make_cute_packed_stride(StrideA{}, {m, k, 1});
+  StrideB stride_b = cutlass::make_cute_packed_stride(StrideB{}, {n, k, 1});
+  StrideD stride_d = cutlass::make_cute_packed_stride(StrideD{}, {m, n, 1});
+  typename Gemm::Arguments args{
+      cutlass::gemm::GemmUniversalMode::kGemm, {m, n, k},
+      {static_cast<ElementA const *>(buffers.a), stride_a,
+       static_cast<ElementB const *>(buffers.b), stride_b,
+       scale_a.get(), layout_sfa, scale_b.get(), layout_sfb},
+      {{}, nullptr, StrideC{}, static_cast<ElementD *>(buffers.d), stride_d},
+      hw_info};
+  args.scheduler.raster_order = kernel_runner_raster_order<Kernel>();
+  num_streams = std::max(1, std::min(num_streams, kKernelRunnerMaxStreams));
+  return kernel_runner_tune_swizzle_array<Gemm>(
+      args, warmup_iterations, iterations, streams, num_streams, avg_ms);
 }
 
 template <typename Gemm>
@@ -525,62 +755,10 @@ int kernel_runner_run_moe_cutlass3(KernelRunnerBuffers buffers, int m, int n, in
       {{1.0f, 0.0f}, nullptr, nullptr, reinterpret_cast<ElementD *>(buffers.d),
        stride_d.get(), nullptr, batch_d.get()},
       hw_info);
-  args.scheduler.raster_order = decltype(args.scheduler.raster_order)::AlongN;
-
-  cutlass::Status status = Gemm::can_implement(args);
-  if (status != cutlass::Status::kSuccess) {
-    return kernel_runner_status_to_error(status);
-  }
-
-  size_t workspace_size = Gemm::get_workspace_size(args);
-  cutlass::device_memory::allocation<unsigned char> workspace(workspace_size);
+  args.scheduler.raster_order = kernel_runner_raster_order<Kernel>();
   num_streams = std::max(1, std::min(num_streams, kKernelRunnerMaxStreams));
-  int swizzles[7] = {2, 2, 1, 1, 1, 1, 1};
-  Gemm gemm;
-  status = gemm.initialize(args, swizzles, workspace.get());
-  if (status != cutlass::Status::kSuccess) {
-    return kernel_runner_status_to_error(status);
-  }
-
-  for (int i = 0; i < warmup_iterations; ++i) {
-    status = gemm.run(streams, num_streams);
-    if (num_streams > 1) {
-      err = cudaDeviceSynchronize();
-      if (err != cudaSuccess) return static_cast<int>(err);
-    }
-    if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  }
-  err = cudaDeviceSynchronize();
-  if (err != cudaSuccess) return static_cast<int>(err);
-
-  cudaEvent_t start, stop;
-  err = cudaEventCreate(&start);
-  if (err != cudaSuccess) return static_cast<int>(err);
-  err = cudaEventCreate(&stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    return static_cast<int>(err);
-  }
-  err = cudaEventRecord(start);
-  if (err == cudaSuccess) {
-    for (int i = 0; i < iterations; ++i) {
-      status = gemm.run(streams, num_streams);
-      if (num_streams > 1) err = cudaDeviceSynchronize();
-      if (err != cudaSuccess || status != cutlass::Status::kSuccess) break;
-    }
-  }
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) err = cudaEventRecord(stop);
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) err = cudaEventSynchronize(stop);
-  float elapsed_ms = 0.0f;
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
-    err = cudaEventElapsedTime(&elapsed_ms, start, stop);
-  }
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
-  if (err != cudaSuccess) return static_cast<int>(err);
-  if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  *avg_ms = elapsed_ms / float(iterations);
-  return 0;
+  return kernel_runner_tune_swizzle_array<Gemm>(
+      args, warmup_iterations, iterations, streams, num_streams, avg_ms);
 }
 
 template <typename Gemm>
@@ -625,88 +803,10 @@ int kernel_runner_run_gemm_cutlass3(KernelRunnerBuffers buffers, int m, int n, i
        reinterpret_cast<ElementD *>(buffers.d), stride_d},
       hw_info);
 
-  args.scheduler.raster_order = RasterOrderOptions::AlongN;
-  args.scheduler.max_swizzle_size = 1;
-
-  cutlass::Status status = Gemm::can_implement(args);
-  if (status != cutlass::Status::kSuccess) {
-    return kernel_runner_status_to_error(status);
-  }
-
-  size_t workspace_size = Gemm::get_workspace_size(args);
-  cutlass::device_memory::allocation<unsigned char> workspace(workspace_size);
-
+  args.scheduler.raster_order = kernel_runner_raster_order<Kernel>();
   num_streams = std::max(1, std::min(num_streams, kKernelRunnerMaxStreams));
-  cudaError_t err = cudaSuccess;
-
-  Gemm gemm;
-  status = gemm.initialize(args, workspace.get(), streams[0]);
-  if (status != cutlass::Status::kSuccess) {
-    return kernel_runner_status_to_error(status);
-  }
-
-  for (int i = 0; i < warmup_iterations; ++i) {
-    status = gemm.run(streams, num_streams);
-    if (status != cutlass::Status::kSuccess) {
-      return kernel_runner_status_to_error(status);
-    }
-  }
-  err = cudaDeviceSynchronize();
-  if (err != cudaSuccess) {
-    return static_cast<int>(err);
-  }
-
-  cudaEvent_t start, stop;
-  err = cudaEventCreate(&start);
-  if (err != cudaSuccess) {
-    return static_cast<int>(err);
-  }
-  err = cudaEventCreate(&stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    return static_cast<int>(err);
-  }
-
-  err = cudaEventRecord(start);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
-  }
-
-  for (int i = 0; i < iterations; ++i) {
-    status = gemm.run(streams, num_streams);
-    if (status != cutlass::Status::kSuccess) {
-      cudaEventDestroy(start);
-      cudaEventDestroy(stop);
-      return kernel_runner_status_to_error(status);
-    }
-  }
-
-  err = cudaEventRecord(stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
-  }
-  err = cudaEventSynchronize(stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
-  }
-  float elapsed_ms = 0.0f;
-  err = cudaEventElapsedTime(&elapsed_ms, start, stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
-    return static_cast<int>(err);
-  }
-  *avg_ms = elapsed_ms / float(iterations);
-
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
-  return 0;
+  return kernel_runner_tune_swizzle<Gemm>(
+      args, warmup_iterations, iterations, streams, num_streams, avg_ms);
 }
 
 template <typename Gemm>
@@ -791,54 +891,10 @@ int kernel_runner_run_grouped_cutlass3(KernelRunnerBuffers buffers, int m, int n
       {ptr_a.get(), stride_a.get(), ptr_b.get(), stride_b.get()},
       {{1.0f, 0.0f}, ptr_c.get(), stride_c.get(), ptr_d.get(), stride_d.get()},
       hw_info);
-  args.scheduler.raster_order = decltype(args.scheduler.raster_order)::AlongN;
-
-  cutlass::Status status = Gemm::can_implement(args);
-  if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  cutlass::device_memory::allocation<unsigned char> workspace(Gemm::get_workspace_size(args));
+  args.scheduler.raster_order = kernel_runner_raster_order<Kernel>();
   num_streams = std::max(1, std::min(num_streams, kKernelRunnerMaxStreams));
-  int swizzles[7] = {2, 2, 1, 1, 1, 1, 1};
-  Gemm gemm;
-  status = gemm.initialize(args, swizzles, workspace.get());
-  if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-
-  for (int i = 0; i < warmup_iterations; ++i) {
-    status = gemm.run(streams, num_streams);
-    if (num_streams > 1) err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) return static_cast<int>(err);
-    if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  }
-  err = cudaDeviceSynchronize();
-  if (err != cudaSuccess) return static_cast<int>(err);
-
-  cudaEvent_t start, stop;
-  err = cudaEventCreate(&start);
-  if (err != cudaSuccess) return static_cast<int>(err);
-  err = cudaEventCreate(&stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    return static_cast<int>(err);
-  }
-  err = cudaEventRecord(start);
-  if (err == cudaSuccess) {
-    for (int i = 0; i < iterations; ++i) {
-      status = gemm.run(streams, num_streams);
-      if (num_streams > 1) err = cudaDeviceSynchronize();
-      if (err != cudaSuccess || status != cutlass::Status::kSuccess) break;
-    }
-  }
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) err = cudaEventRecord(stop);
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) err = cudaEventSynchronize(stop);
-  float elapsed_ms = 0.0f;
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
-    err = cudaEventElapsedTime(&elapsed_ms, start, stop);
-  }
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
-  if (err != cudaSuccess) return static_cast<int>(err);
-  if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  *avg_ms = elapsed_ms / float(iterations);
-  return 0;
+  return kernel_runner_tune_swizzle_array<Gemm>(
+      args, warmup_iterations, iterations, streams, num_streams, avg_ms);
 }
 
 template <typename Gemm>
@@ -924,51 +980,10 @@ int kernel_runner_run_grouped_gemm_cutlass3(KernelRunnerBuffers buffers, int m, 
       {ptr_a.get(), stride_a.get(), ptr_b.get(), stride_b.get()},
       {{1.0f, 0.0f}, ptr_c.get(), stride_c.get(), ptr_d.get(), stride_d.get()},
       hw_info);
-  args.scheduler.raster_order = decltype(args.scheduler.raster_order)::AlongN;
-  args.scheduler.max_swizzle_size = 1;
-
-  cutlass::Status status = Gemm::can_implement(args);
-  if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  cutlass::device_memory::allocation<unsigned char> workspace(Gemm::get_workspace_size(args));
+  args.scheduler.raster_order = kernel_runner_raster_order<Kernel>();
   num_streams = std::max(1, std::min(num_streams, kKernelRunnerMaxStreams));
-  Gemm gemm;
-  status = gemm.initialize(args, workspace.get(), streams[0]);
-  if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-
-  for (int i = 0; i < warmup_iterations; ++i) {
-    status = gemm.run(streams, num_streams);
-    if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  }
-  err = cudaDeviceSynchronize();
-  if (err != cudaSuccess) return static_cast<int>(err);
-
-  cudaEvent_t start, stop;
-  err = cudaEventCreate(&start);
-  if (err != cudaSuccess) return static_cast<int>(err);
-  err = cudaEventCreate(&stop);
-  if (err != cudaSuccess) {
-    cudaEventDestroy(start);
-    return static_cast<int>(err);
-  }
-  err = cudaEventRecord(start);
-  if (err == cudaSuccess) {
-    for (int i = 0; i < iterations; ++i) {
-      status = gemm.run(streams, num_streams);
-      if (status != cutlass::Status::kSuccess) break;
-    }
-  }
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) err = cudaEventRecord(stop);
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) err = cudaEventSynchronize(stop);
-  float elapsed_ms = 0.0f;
-  if (err == cudaSuccess && status == cutlass::Status::kSuccess) {
-    err = cudaEventElapsedTime(&elapsed_ms, start, stop);
-  }
-  cudaEventDestroy(start);
-  cudaEventDestroy(stop);
-  if (err != cudaSuccess) return static_cast<int>(err);
-  if (status != cutlass::Status::kSuccess) return kernel_runner_status_to_error(status);
-  *avg_ms = elapsed_ms / float(iterations);
-  return 0;
+  return kernel_runner_tune_swizzle<Gemm>(
+      args, warmup_iterations, iterations, streams, num_streams, avg_ms);
 }
 
 #define STRASSEN_RUNNER_EXPORT_CUTLASS2(function_name, gemm_type) \
@@ -996,6 +1011,16 @@ int kernel_runner_run_grouped_gemm_cutlass3(KernelRunnerBuffers buffers, int m, 
                                int split_k_slices, float *avg_ms) { \
     return kernel_runner_run_cutlass3<gemm_type>(buffers, m, n, k, warmup_iterations, \
                                                 iterations, streams, num_streams, split_k_slices, avg_ms); \
+  }
+
+#define STRASSEN_RUNNER_EXPORT_FP8_BLOCKWISE_CUTLASS3(function_name, gemm_type, scale_config) \
+  extern "C" int function_name(KernelRunnerBuffers buffers, int m, int n, int k, \
+                               int warmup_iterations, int iterations, \
+                               cudaStream_t *streams, int num_streams, \
+                               int split_k_slices, float *avg_ms) { \
+    return kernel_runner_run_fp8_blockwise_cutlass3<gemm_type, scale_config>( \
+        buffers, m, n, k, warmup_iterations, iterations, streams, num_streams, \
+        split_k_slices, avg_ms); \
   }
 
 #define STRASSEN_RUNNER_EXPORT_MOE_CUTLASS3(function_name, gemm_type) \

@@ -103,15 +103,15 @@ using TensorOpElem = cutlass::bfloat16_t;
 // A matrix configuration
 using         ElementA    = TensorOpElem;                                // Element type for A matrix operand
 using         LayoutA     = cutlass::layout::RowMajor;                      // Layout type for A matrix operand
-using         SubMatLayoutA = cutlass::layout::StrassenLayout;
-// using         SubMatLayoutA = cutlass::layout::OriginalLayout;
+// using         SubMatLayoutA = cutlass::layout::StrassenLayout;
+using         SubMatLayoutA = cutlass::layout::OriginalLayout;
 constexpr int AlignmentA  = 128 / cutlass::sizeof_bits<ElementA>::value;    // Memory access granularity/alignment of A matrix in units of elements (up to 16 bytes)
 
 // B matrix configuration
 using         ElementB    = TensorOpElem;                                // Element type for B matrix operand
-using         LayoutB     = cutlass::layout::RowMajor;                   // Layout type for B matrix operand
-using         SubMatLayoutB = cutlass::layout::StrassenLayout;
-// using         SubMatLayoutB = cutlass::layout::OriginalLayout;
+using         LayoutB     = cutlass::layout::RowMajor;                   // RowMajor or ColumnMajor for B matrix operand
+// using         SubMatLayoutB = cutlass::layout::StrassenLayout;
+using         SubMatLayoutB = cutlass::layout::OriginalLayout;
 constexpr int AlignmentB  = 128 / cutlass::sizeof_bits<ElementB>::value;    // Memory access granularity/alignment of B matrix in units of elements (up to 16 bytes)
 
 // C/D matrix configuration
@@ -145,12 +145,14 @@ using EpilogueScheduleM2To6 = EpilogueScheduleM0;
 #elif defined(COOPERATIVE)
 using TileShapeM0           = Shape<_128,_256,_64>;                           // Threadblock-level tile size
 using TileShapeM2To6        = Shape<_128,_256,_64>;
-using ClusterShape        = Shape<_2,_1,_1>;                                // Shape of the threadblocks in a cluster
+using ClusterShape        = Shape<_1,_2,_1>;                                // Shape of the threadblocks in a cluster
 const uint StageCountTypeM0   = cute::is_void_v<ElementC> ? 4 : 4;          // Stage count maximized based on the tile size
 const uint StageCountTypeM2M6 = cute::is_void_v<ElementC> ? 4 : 4;
-const uint StageCountTypeM4M5 = cute::is_void_v<ElementC> ? 4 : 3;
+const uint StageCountTypeM4M5 = cute::is_void_v<ElementC> ? 4 : 4;
 using PresumTileShapeA    = Shape<_2, _256>;
-using PresumTileShapeB    = Shape<_2, _256>;
+using PresumTileShapeB    = cute::conditional_t<cute::is_same_v<LayoutB, cutlass::layout::RowMajor>,
+                                                Shape<_2, _256>,
+                                                Shape<_4, _128>>;
 using KernelScheduleM2To6 = cutlass::gemm::KernelTmaWarpSpecializedCooperative;       // Kernel to launch based on the default setting in the Collective Builder
 using EpilogueScheduleM2To6 = cutlass::epilogue::TmaWarpSpecializedCooperative;
 using KernelScheduleM0 = cutlass::gemm::KernelTmaWarpSpecializedCooperative;
@@ -163,14 +165,16 @@ const uint StageCountTypeM0 = 4 ; //cutlass::gemm::collective::StageCountAuto;  
 const uint StageCountTypeM2M6 = 6 ;
 const uint StageCountTypeM4M5 = 6;
 using PresumTileShapeA    = Shape<_2, _256>;
-using PresumTileShapeB    = Shape<_2, _256>;
+using PresumTileShapeB    = cute::conditional_t<cute::is_same_v<LayoutB, cutlass::layout::RowMajor>,
+                                                Shape<_2, _256>,
+                                                Shape<_4, _128>>;
 using KernelScheduleM2To6 = cutlass::gemm::KernelTmaWarpSpecializedPingpong;       // Kernel to launch based on the default setting in the Collective Builder
 using EpilogueScheduleM2To6 = cutlass::epilogue::TmaWarpSpecialized;
 using KernelScheduleM0 = cutlass::gemm::KernelTmaWarpSpecializedCooperative;
 using EpilogueScheduleM0 = cutlass::epilogue::TmaWarpSpecializedCooperative;
 #endif
 
-using PresumOpts = cutlass::gemm::device::PresumOpt<>;//<0,0,0,0>;
+using PresumOpts = cutlass::gemm::device::PresumOpt<>;//0,0,0,0>;
 //StageCount = 6 is a little slower than this with swizzle = 8.
 //TODO: Stages 5 produces wrong results for C2
 
@@ -229,7 +233,7 @@ using StrassenGroups = StrassenLevel1Groups<StrassenPresum<1, 0, TileShapeM0, Al
                                                                   RWCTypes<CUW<2, LayoutFinal, LayoutNone, Expr<Neg<6>>, Expr<Plus<2, MemGlobal, LayoutInterim1D>>>>, //C2 = C2-M6
                                                                   AllPresumsM1To6>
                                             >;
-using ScheduleStrassenGroups1 = ScheduleStrassenGroups<ParallelMiGroups<KernelScheduleM0, EpilogueScheduleM0, false, FusedMiGroup<7, 0>>,
+using ScheduleStrassenGroups1 = ScheduleStrassenGroups<ParallelMiGroups<KernelScheduleM0, EpilogueScheduleM0, false, FusedMiGroup<7, 0>>, //FusedMiGroup<7, 2>, FusedMiGroup<7, 4>>
                                                        ParallelMiGroups<KernelScheduleM2To6, EpilogueScheduleM2To6, false, FusedMiGroup<7, 2>>, //TODO: Change this to true
                                                                                                                           //  FusedMiGroup<7, 4>>
                                                                                 // FusedMiGroup<7, 6>>
@@ -664,7 +668,7 @@ void initialize(const Options &options) {
   initialize_block(block_C, seed + 2021, false, false, false);
 }
 
-template <class Element>
+template <class Element, class Layout>
 __global__ void unpack_strassen_layout(
   Element const* packed, Element* original, int rows, int columns) {
   int row = blockIdx.x;
@@ -672,13 +676,15 @@ __global__ void unpack_strassen_layout(
   int half_columns = columns / 2;
   int row_in_quadrant = row % half_rows;
   int row_quadrant = row / half_rows;
+  auto layout = Layout::packed({rows, columns});
+  auto quadrant_layout = Layout::packed({half_rows, half_columns});
 
   for (int column = threadIdx.x; column < columns; column += blockDim.x) {
     int column_in_quadrant = column % half_columns;
     int quadrant = row_quadrant * 2 + column / half_columns;
     int packed_idx = quadrant * half_rows * half_columns +
-                     row_in_quadrant * half_columns + column_in_quadrant;
-    original[row * columns + column] = packed[packed_idx];
+                     quadrant_layout({row_in_quadrant, column_in_quadrant});
+    original[layout({row, column})] = packed[packed_idx];
   }
 }
 
@@ -717,13 +723,13 @@ bool verify(const Options &options) {
 
   if constexpr (std::is_same_v<SubMatLayoutA, cutlass::layout::StrassenLayout>) {
     block_reference_A.reset(options.m * options.k);
-    unpack_strassen_layout<<<options.m, 256>>>(
+    unpack_strassen_layout<ElementA, LayoutA><<<options.m, 256>>>(
       block_A.get(), block_reference_A.get(), options.m, options.k);
     reference_A = block_reference_A.get();
   }
   if constexpr (std::is_same_v<SubMatLayoutB, cutlass::layout::StrassenLayout>) {
     block_reference_B.reset(options.k * options.n);
-    unpack_strassen_layout<<<options.k, 256>>>(
+    unpack_strassen_layout<ElementB, LayoutB><<<options.k, 256>>>(
       block_B.get(), block_reference_B.get(), options.k, options.n);
     reference_B = block_reference_B.get();
   }

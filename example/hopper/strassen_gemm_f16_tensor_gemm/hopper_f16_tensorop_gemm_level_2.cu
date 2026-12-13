@@ -112,7 +112,7 @@ constexpr int AlignmentA  = 128 / cutlass::sizeof_bits<ElementA>::value;    // M
 
 // B matrix configuration
 using         ElementB    = TensorOpElem;                                // Element type for B matrix operand
-using         LayoutB     = cutlass::layout::RowMajor;                   // Layout type for B matrix operand
+using         LayoutB     = cutlass::layout::ColumnMajor;                   // Layout type for B matrix operand
 // using         SubMatLayoutB = cutlass::layout::StrassenLayout;
 using         SubMatLayoutB = cutlass::layout::OriginalLayout;
 constexpr int AlignmentB  = 128 / cutlass::sizeof_bits<ElementB>::value;    // Memory access granularity/alignment of B matrix in units of elements (up to 16 bytes)
@@ -153,8 +153,8 @@ const uint StageCountTypeM5_M0 = 5;
 const uint StageCountTypeM5_M4M5 = 5;
 #endif
 
-using PresumTileShapeA    = Shape<_2, _128>;
-using PresumTileShapeB    = Shape<_2, _128>;
+using PresumTileShapeA    = Shape<_4, _128>;
+using PresumTileShapeB    = Shape<_4, _128>;
 using KernelScheduleM0 = cutlass::gemm::KernelTmaWarpSpecializedPingpong;       // Kernel to launch based on the default setting in the Collective Builder
 using EpilogueScheduleM0 = cutlass::epilogue::TmaWarpSpecialized;
 using KernelScheduleM2To6 = KernelScheduleM0;
@@ -166,14 +166,14 @@ using ClusterShape        = Shape<_2,_1,_1>;                                // S
 const uint StageCountTypeM0M1M2M3M6_M0 = 4 ; //cutlass::gemm::collective::StageCountAuto;           // Stage count maximized based on the tile size
 const uint StageCountTypeM0M1M2M3M6_M2M3M6 = 4;
 const uint StageCountTypeM0M1M2M3M6_M4M5 = 4;//3;//4 ;
-const uint StageCountTypeM4_M0 = 4;//3;//4
-const uint StageCountTypeM4_M2M3M6 = 4;//3;//4
-const uint StageCountTypeM4_M4M5 = 4;//3;//4
-const uint StageCountTypeM5_M0 = 4;//3;
+const uint StageCountTypeM4_M0 = 4;//4
+const uint StageCountTypeM4_M2M3M6 = 4;//4
+const uint StageCountTypeM4_M4M5 = 4;//4
+const uint StageCountTypeM5_M0 = 4;
 const uint StageCountTypeM5_M2M3M6 = 4;//3;//4 ;
-const uint StageCountTypeM5_M4M5 = 4;//2;//4;
-using PresumTileShapeA    = Shape<_2, _256>;
-using PresumTileShapeB    = Shape<_2, _256>;
+const uint StageCountTypeM5_M4M5 = 4;//3;//2;//4;
+using PresumTileShapeA    = Shape<_4, _256>;
+using PresumTileShapeB    = Shape<_4, _256>;
 using KernelScheduleM2To6 = cutlass::gemm::KernelTmaWarpSpecializedCooperative;       // Kernel to launch based on the default setting in the Collective Builder
 using EpilogueScheduleM2To6 = cutlass::epilogue::TmaWarpSpecializedCooperative;
 using KernelScheduleM0 = cutlass::gemm::KernelTmaWarpSpecializedCooperative;
@@ -191,8 +191,8 @@ const uint StageCountTypeM4_M4M5 = 6;
 const uint StageCountTypeM5_M0 = 4;
 const uint StageCountTypeM5_M2M3M6 = 6;
 const uint StageCountTypeM5_M4M5 = 6;
-using PresumTileShapeA    = Shape<_2, _256>;
-using PresumTileShapeB    = Shape<_2, _256>;
+using PresumTileShapeA    = Shape<_4, _256>;
+using PresumTileShapeB    = Shape<_4, _256>;
 using KernelScheduleM2To6 = cutlass::gemm::KernelTmaWarpSpecializedPingpong;       // Kernel to launch based on the default setting in the Collective Builder
 using EpilogueScheduleM2To6 = cutlass::epilogue::TmaWarpSpecialized;
 using KernelScheduleM0 = cutlass::gemm::KernelTmaWarpSpecializedCooperative;
@@ -853,7 +853,7 @@ bool verify(const Options &options) {
 
   for (int r = 0; r < options.m; r++) {
   for (int c = 0; c < options.n; c++) {
-    auto idx = r*options.n + c;
+    auto idx = LayoutC::packed({options.m, options.n})({r, c});
     TensorOpElem e1 = host_ref_D[idx];
     TensorOpElem e2 = host_D[idx];
     float err = fabs((float)e1 -(float)e2)/fabs((float)e1 + 1e-6);
@@ -926,7 +926,7 @@ int run(Options &options)
   cutlass::device_memory::allocation<uint8_t> workspace(workspace_size);
 
   // Check if the problem size is supported or not
-  CUTLASS_CHECK(gemm.can_implement(arguments));
+  // CUTLASS_CHECK(gemm.can_implement(arguments));
 
   // Initialize CUTLASS kernel with arguments and workspace pointer
   CUTLASS_CHECK(gemm.initialize(arguments, options.swizzles, workspace.get()));

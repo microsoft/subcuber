@@ -97,55 +97,28 @@ The runner requires the GEMM problem size, data type, GPU architecture, Strassen
 Supported values:
 
 ```text
---dtype=f32|f16|fp64
+--dtype=f32|f16|fp8|fp64
 --gpu_arch=volta|ampere|hopper|blackwell
 --strassen_level=0|1|2|all
 ```
 
-Optional filtering:
+Optional `--sleep_seconds=N` sets a nonnegative integer delay in seconds between
+candidate benchmarks and split-K trials. Use `--sleep_seconds=0` to disable the delay
+or `--sleep_seconds=1` for one second. When omitted, the delay is 5 seconds for `f32`
+and 10 seconds for `f16`/`fp8`/`f64`. It does not apply between warmup or timed iterations,
+or after the final benchmark.
 
-```bash
-./build/kernel_runner \
-	--m=4096 --n=4096 --k=4096 \
-	--dtype=f32 --gpu_arch=ampere --strassen_level=all \
-	--iterations=10 --warmup=2 --streams=7 \
-	--kernel_regex='presum'
-```
-
-The Hopper fp16 level-2 cooperative-pingpong kernel uses the example's
-`L2_SCHED_TMA_REDUCE_ADD` schedule, with 2x256 A/B presum tiles and original
-row-major input layouts:
-
-```bash
-make kernel_runner_hopper
-timeout 30s ./build/kernel_runner_hopper \
-	--m=16384 --n=16384 --k=16384 \
-	--dtype=f16 --gpu_arch=hopper --strassen_level=2 \
-	--iterations=10 --warmup=2 --streams=1 \
-	--kernel_regex='level_2_cooperative_pingpong_max_fusion_tma_reduce'
-```
-
-This kernel defaults to `--split-compile=1`; parallel split compilation can
-fail register allocation with CUDA 13.2. The runner benchmarks without checking
-output. Run its full-output reference test separately:
-
-```bash
-make -C tests test_hopper_f16_tensorop_strassen_winograd_level_2_cooperative_pingpong_tma_reduce
-timeout 30s ./tests/test_hopper_f16_tensorop_strassen_winograd_level_2_cooperative_pingpong_tma_reduce
-```
-
-The fp16 MoE grouped GEMM treats `m` as the number of routed token rows per
+The MoE grouped GEMM treats `m` as the number of routed token rows per
 expert, `k` as the input hidden size, and `n` as the output hidden size. Each
 expert uses a separate `k` by `n` weight matrix, so the total number of token
-rows is `m * experts`. Because all experts have the same shape, the runner uses
-one fp16 `cublasGemmStridedBatchedEx` call. Run it at Strassen level 0:
+rows is `m * experts`. Run it as:
 
 ```bash
 ./build/kernel_runner \
 	--m=4096 --n=4096 --k=4096 \
-	--dtype=f16 --gpu_arch=hopper --strassen_level=0 \
+	--dtype=f16 --gpu_arch=hopper \
 	--iterations=10 --warmup=2 --streams=1 \
-	--experts=8 --kernel_regex='cublas_grouped_moe'
+	--experts=8
 ```
 
 `--groups=N` is accepted as an alias for `--experts=N`.

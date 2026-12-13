@@ -61,10 +61,12 @@
 
 // 3.x
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
+#include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/device/strassen_decls.h"
 #include "cutlass/strassen_presum_global_kernel.h"
 #include "cutlass/layout/strassen_layout.hpp"
 
+#include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/epilogue/collective/collective_strassen_builder.hpp"
 #include "cutlass/gemm/collective/collective_strassen_gemm_builder.hpp"
 #include "cutlass/gemm/kernel/strassen_gemm_universal.hpp"
@@ -100,34 +102,6 @@ class StrassenGemmUniversalAdapter;
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////// CUTLASS 3.x API /////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
-
-namespace detail {
-
-// Work-around for some DispatchPolicy types not having a Stages member.
-// In that case, the Stages value is 0.  Most code should static_assert
-// that the number of stages is valid.
-
-// Whether DispatchPolicy::Stages is valid.
-// It should also be convertible to int, but if not, that will show up
-// as a build error when StrassenGemmUniversalAdapter attempts to assign it to kStages.
-template <class DispatchPolicy, class Enable = void>
-struct has_Stages : cute::false_type {};
-
-template <class DispatchPolicy>
-struct has_Stages<DispatchPolicy, cute::void_t<decltype(DispatchPolicy::Stages)>> : cute::true_type {};
-
-template<class DispatchPolicy>
-constexpr int stages_member(DispatchPolicy) {
-  if constexpr (has_Stages<DispatchPolicy>::value) {
-    return DispatchPolicy::Stages;
-  }
-  else {
-    return 0;
-  }
-}
-
-} // namespace detail
-
 
 template<typename Elem>
 static __global__ void presumcheck(uint R, uint C, Elem* presum) {
@@ -196,7 +170,9 @@ template<typename StrassenGroups_, typename ScheduleStrassenGroups_,
           int AlignmentD = 128 / cutlass::sizeof_bits<ElementD_>::value>
 class StrassenGemmKernels {
 public:
-        using ElementD = ElementD_;
+  using ElementD = ElementD_;
+  using SubmatrixLayoutA = SubMatLayoutA;
+  using SubmatrixLayoutB = SubMatLayoutB;
   using StrassenGroups = StrassenGroups_;
   using ScheduleStrassenGroups = ScheduleStrassenGroups_;
   using PresumOpt = typename std::conditional<std::is_same<PresumOpt_, void>::value, cutlass::gemm::device::PresumOpt<>, PresumOpt_>::type;
@@ -281,6 +257,8 @@ class StrassenGemmUniversalAdapter<
 {
 public:
   using ScheduleStrassenGroups = typename StrassenGemmKernels::ScheduleStrassenGroups;
+  using SubmatrixLayoutA = typename StrassenGemmKernels::SubmatrixLayoutA;
+  using SubmatrixLayoutB = typename StrassenGemmKernels::SubmatrixLayoutB;
   using GemmKernelM0 = GetUnderlyingKernel_t<typename StrassenGemmKernels::GemmKernelM0>;
   using GemmKernelM1 = GetUnderlyingKernel_t<typename StrassenGemmKernels::GemmKernelM1>;
   using GemmKernelM2 = GetUnderlyingKernel_t<typename StrassenGemmKernels::GemmKernelM2>;
@@ -461,11 +439,26 @@ public:
           const int presum_b_log_tile_multiplier = PresumOpt::FixedPresumTileMultilplierLogB != UINT32_MAX ?
                                                       PresumOpt::FixedPresumTileMultilplierLogB :
                                                       GemmKernelM0::Mma::get_presum_log_multiplier(k, m);
+          if constexpr (requires { GemmKernelM0::Mma::get_presum_log_divider(k, n); }) {
+            const int presum_a_log_tile_divider = PresumOpt::FixedPresumTileDividerLogA != UINT32_MAX ?
+                                                     PresumOpt::FixedPresumTileDividerLogA :
+                                                     GemmKernelM0::Mma::get_presum_log_divider(k, n);
+            const int presum_b_log_tile_divider = PresumOpt::FixedPresumTileDividerLogB != UINT32_MAX ?
+                                                     PresumOpt::FixedPresumTileDividerLogB :
+                                                     GemmKernelM0::Mma::get_presum_log_divider(k, m);
+            const int64_t presum_a_coverage = (int64_t(n) << presum_a_log_tile_multiplier) >> presum_a_log_tile_divider;
+            const int64_t presum_b_coverage = (int64_t(m) << presum_b_log_tile_multiplier) >> presum_b_log_tile_divider;
+            if ((has_A_presums && presum_a_coverage < k) ||
+                (has_B_presums && presum_b_coverage < k)) {
+              return Status::kErrorInvalidProblem;
+            }
+          }
           const int total_presum_iterations = std::max(GemmKernelM0::Mma::kPresumComputeIterationsA*has_A_presums*(1<<presum_a_log_tile_multiplier),
                                                        GemmKernelM0::Mma::kPresumComputeIterationsB*has_B_presums*(1<<presum_b_log_tile_multiplier));
           int required_k = total_presum_iterations * size<2>(typename GemmKernelM0::Mma::TileShape{});
-          if (k/2 < required_k)
+          if (k/2 < required_k) {
             return Status::kErrorInvalidProblem;
+          }
         }
       }
       return Status::kSuccess;
@@ -509,6 +502,18 @@ public:
     }
   }
 
+  static size_t get_presum_a_scale_workspace_size(Arguments const &args) {
+    if constexpr (requires { args.mainloop.ptr_SFA; }) {
+      size_t presum_a_size = get_presum_a_workspace_size(args);
+      presum_a_size = presum_a_size * (sizeof(typename GemmKernelM0::Mma::ElementBlockScale)/sizeof(ElementA));
+      presum_a_size = presum_a_size/args.mainloop.get_scale_a_elems();
+      return presum_a_size;
+    }
+    else {
+      return 0;
+    }
+  }
+
   static std::vector<size_t> get_presum_a_batch_indices(Arguments const &args) {
     auto workspace_size = [](auto const &problem_shape) {
       return StrassenGroups::Group0::AllPresums::numAPresumYes() * sizeof(ElementA) *
@@ -535,6 +540,18 @@ public:
     }
     else {
       return vec;
+    }
+  }
+
+  static size_t get_presum_b_scale_workspace_size(Arguments const &args) {
+    if constexpr (requires { args.mainloop.ptr_SFB; }) {
+      size_t presum_b_size = get_presum_b_workspace_size(args);
+      presum_b_size = presum_b_size * sizeof(typename GemmKernelM0::Mma::ElementBlockScale)/sizeof(ElementB);
+      presum_b_size = presum_b_size/args.mainloop.get_scale_b_elems();
+      return presum_b_size;
+    }
+    else {
+      return 0;
     }
   }
 
@@ -633,7 +650,9 @@ public:
     }
 
     workspace_bytes += get_presum_a_workspace_size(args) + get_grouped_gemm_index_size(args) +
+                       get_presum_a_scale_workspace_size(args) + /*grouped_gemm? */
                        get_presum_b_workspace_size(args) + get_grouped_gemm_index_size(args) +
+                       get_presum_b_scale_workspace_size(args) +
                        get_postsum_m_workspace_size(args) + get_grouped_gemm_index_size(args) +
                        GemmKernelM0::get_workspace_size(args) + GemmKernelM1::get_workspace_size(args) + 
                        GemmKernelM2::get_workspace_size(args) + GemmKernelM3::get_workspace_size(args) +
@@ -762,6 +781,19 @@ public:
     return (ElementD*)((char*)get_presum_b_ptr(args, workspace) + get_presum_b_workspace_size(args));
   }
 
+  static auto get_presum_a_scale_ptr(Arguments const& args, void* workspace) {
+    using ElementBlockScale = typename CollectiveMainloop::ElementBlockScale;
+    size_t offset = get_presum_a_workspace_size(args) + get_presum_b_workspace_size(args) +
+      get_postsum_m_workspace_size(args) + 3 * get_grouped_gemm_index_size(args);
+    return reinterpret_cast<ElementBlockScale*>(static_cast<char*>(workspace) + offset);
+  }
+
+  static auto get_presum_b_scale_ptr(Arguments const& args, void* workspace) {
+    using ElementBlockScale = typename CollectiveMainloop::ElementBlockScale;
+    return reinterpret_cast<ElementBlockScale*>(reinterpret_cast<char*>(get_presum_a_scale_ptr(args, workspace)) +
+      get_presum_a_scale_workspace_size(args));
+  }
+
   /// Initializes GEMM state from arguments.
   Status
   initialize(
@@ -811,6 +843,27 @@ public:
     uint64_t* postsum_m_batch_indices = (uint64_t*)((char*)workspace + workspace_offset);
     workspace_offset += get_grouped_gemm_index_size(args);
 
+    void* presum_a_scale_workspace = nullptr;
+    void* presum_b_scale_workspace = nullptr;
+    if constexpr (requires { args.mainloop.ptr_SFA; args.mainloop.ptr_SFB; }) {
+      presum_a_scale_workspace = (char*)workspace + workspace_offset;
+      workspace_offset += get_presum_a_scale_workspace_size(args);
+      presum_b_scale_workspace = (char*)workspace + workspace_offset;
+      workspace_offset += get_presum_b_scale_workspace_size(args);
+
+      if constexpr (StrassenGroups::PresumGroup::AllPresums::APresumComputeLoads(PresumCompute).numAccess() > 0) {
+        using ElementBlockScale = typename GemmKernelM0::Mma::ElementBlockScale;
+        size_t scale_count = get_presum_a_scale_workspace_size(args) / sizeof(ElementBlockScale);
+        int block_count = int((scale_count + 255) / 256);
+        KernelFill<<<block_count, 256, 0, stream>>>(
+          static_cast<ElementBlockScale*>(presum_a_scale_workspace), scale_count, ElementBlockScale(1));
+        cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess) {
+          return Status::kErrorInternal;
+        }
+      }
+    }
+
     int* sem_workspace = (int*)(((char*)workspace) + workspace_offset);
 
     if (presum_a_batch_indices != nullptr) {
@@ -856,7 +909,8 @@ public:
                                         presum_a_workspace, presum_a_batch_indices,
                                         presum_b_workspace, presum_b_batch_indices,
                                         postsum_m_workspace, postsum_m_batch_indices,
-                                        sem_workspace, stream, cuda_adapter);
+                                        sem_workspace, stream, cuda_adapter,
+                                        presum_a_scale_workspace, presum_b_scale_workspace);
       if (err == Status::kErrorInternal) return err;
     }
 
@@ -872,7 +926,8 @@ public:
                                         presum_a_workspace, presum_a_batch_indices,
                                         presum_b_workspace, presum_b_batch_indices,
                                         postsum_m_workspace, postsum_m_batch_indices,
-                                        sem_workspace, stream, cuda_adapter);
+                                        sem_workspace, stream, cuda_adapter,
+                                        presum_a_scale_workspace, presum_b_scale_workspace);
       if (err == Status::kErrorInternal) return err;
     }
 
@@ -888,7 +943,8 @@ public:
                                         presum_a_workspace, presum_a_batch_indices,
                                         presum_b_workspace, presum_b_batch_indices,
                                         postsum_m_workspace, postsum_m_batch_indices,
-                                        sem_workspace, stream, cuda_adapter);
+                                        sem_workspace, stream, cuda_adapter,
+                                        presum_a_scale_workspace, presum_b_scale_workspace);
       if (err == Status::kErrorInternal) return err;
     }
 
@@ -904,7 +960,8 @@ public:
                                         presum_a_workspace, presum_a_batch_indices,
                                         presum_b_workspace, presum_b_batch_indices,
                                         postsum_m_workspace, postsum_m_batch_indices,
-                                        sem_workspace, stream, cuda_adapter);
+                                        sem_workspace, stream, cuda_adapter,
+                                        presum_a_scale_workspace, presum_b_scale_workspace);
       if (err == Status::kErrorInternal) return err;
     }
 
@@ -920,7 +977,8 @@ public:
                                         presum_a_workspace, presum_a_batch_indices,
                                         presum_b_workspace, presum_b_batch_indices,
                                         postsum_m_workspace, postsum_m_batch_indices,
-                                        sem_workspace, stream, cuda_adapter);
+                                        sem_workspace, stream, cuda_adapter,
+                                        presum_a_scale_workspace, presum_b_scale_workspace);
       if (err == Status::kErrorInternal) return err;
     }
 
@@ -936,7 +994,8 @@ public:
                                         presum_a_workspace, presum_a_batch_indices,
                                         presum_b_workspace, presum_b_batch_indices,
                                         postsum_m_workspace, postsum_m_batch_indices,
-                                        sem_workspace, stream, cuda_adapter);
+                                        sem_workspace, stream, cuda_adapter,
+                                        presum_a_scale_workspace, presum_b_scale_workspace);
       if (err == Status::kErrorInternal) return err;
     }
 
@@ -952,7 +1011,8 @@ public:
                                         presum_a_workspace, presum_a_batch_indices,
                                         presum_b_workspace, presum_b_batch_indices,
                                         postsum_m_workspace, postsum_m_batch_indices,
-                                        sem_workspace, stream, cuda_adapter);
+                                        sem_workspace, stream, cuda_adapter,
+                                        presum_a_scale_workspace, presum_b_scale_workspace);
       if (err == Status::kErrorInternal) return err;
     }
 
@@ -981,7 +1041,9 @@ public:
     ElementD* postsum_m, uint64_t* postsum_m_batch_indices,
     void* sem_workspace,
     cudaStream_t stream = nullptr,
-    CudaHostAdapter* cuda_adapter = nullptr) {
+    CudaHostAdapter* cuda_adapter = nullptr,
+    void* presum_a_scale_workspace = nullptr,
+    void* presum_b_scale_workspace = nullptr) {
 
     CUTLASS_TRACE_HOST("GemmUniversal::initialize() - workspace "
       << sem_workspace << ", stream: " << (stream ? "non-null" : "null"));
@@ -1038,6 +1100,21 @@ public:
         presum_m_b, presum_b_batch_indices, postsum_m, postsum_m_batch_indices, sem_workspace);
       params6 = GemmKernelM6::to_underlying_arguments(args6, presum_m_a, presum_a_batch_indices,
         presum_m_b, presum_b_batch_indices, postsum_m, postsum_m_batch_indices, sem_workspace);
+    } else if constexpr (requires { args0.mainloop.ptr_SFA; args0.mainloop.ptr_SFB; }) {
+      params0 = GemmKernelM0::to_underlying_arguments(args0, presum_m_a, presum_m_b, postsum_m,
+        sem_workspace, presum_a_scale_workspace, presum_b_scale_workspace);
+      params1 = GemmKernelM1::to_underlying_arguments(args1, presum_m_a, presum_m_b, postsum_m,
+        sem_workspace, presum_a_scale_workspace, presum_b_scale_workspace);
+      params2 = GemmKernelM2::to_underlying_arguments(args2, presum_m_a, presum_m_b, postsum_m,
+        sem_workspace, presum_a_scale_workspace, presum_b_scale_workspace);
+      params3 = GemmKernelM3::to_underlying_arguments(args3, presum_m_a, presum_m_b, postsum_m,
+        sem_workspace, presum_a_scale_workspace, presum_b_scale_workspace);
+      params4 = GemmKernelM4::to_underlying_arguments(args4, presum_m_a, presum_m_b, postsum_m,
+        sem_workspace, presum_a_scale_workspace, presum_b_scale_workspace);
+      params5 = GemmKernelM5::to_underlying_arguments(args5, presum_m_a, presum_m_b, postsum_m,
+        sem_workspace, presum_a_scale_workspace, presum_b_scale_workspace);
+      params6 = GemmKernelM6::to_underlying_arguments(args6, presum_m_a, presum_m_b, postsum_m,
+        sem_workspace, presum_a_scale_workspace, presum_b_scale_workspace);
     } else {
       params0 = GemmKernelM0::to_underlying_arguments(args0, presum_m_a, presum_m_b, postsum_m,
         sem_workspace);
@@ -1857,6 +1934,9 @@ public:
   using ChildStrassenGemmM4 = StrassenGemmUniversalAdapter<StrassenGemmKernelsM4>;
   using ChildStrassenGemmM5 = StrassenGemmUniversalAdapter<StrassenGemmKernelsM5>;
   using ChildStrassenGemmM6 = StrassenGemmUniversalAdapter<StrassenGemmKernelsM6>;
+  using GemmKernel = typename ChildStrassenGemmM0::GemmKernel;
+  using CollectiveMainloop = typename ChildStrassenGemmM0::CollectiveMainloop;
+  using EpilogueOutputOp = typename ChildStrassenGemmM0::EpilogueOutputOp;
 
   /// Argument structure: User API
   using Arguments = typename ChildStrassenGemmM0::Arguments;
@@ -1887,6 +1967,14 @@ public:
 
 public:
   static constexpr size_t kChildWorkspaceAlignment = 32;
+
+  static auto get_presum_a_ptr(Arguments const& args, void* workspace) {
+    return ChildStrassenGemmM0::get_presum_a_ptr(args, workspace);
+  }
+
+  static auto get_presum_b_ptr(Arguments const& args, void* workspace) {
+    return ChildStrassenGemmM0::get_presum_b_ptr(args, workspace);
+  }
 
   static size_t align_child_workspace_size(size_t bytes) {
     return ((bytes + kChildWorkspaceAlignment - 1) / kChildWorkspaceAlignment) * kChildWorkspaceAlignment;
@@ -1922,10 +2010,15 @@ public:
                                                           StrideD stride_D,   ElementD* ptr_D,
                                                           StrideD stride_D2,  ElementD* ptr_D2,
                                                           int level_1_idx, bool halve_problem_size) { 
+    auto child_mainloop = args.mainloop;
+    child_mainloop.ptr_A = ptr_A;
+    child_mainloop.dA = stride_A;
+    child_mainloop.ptr_B = ptr_B;
+    child_mainloop.dB = stride_B;
     typename ChildGemm::Arguments args_child(
       args.mode,
       (halve_problem_size) ? args.get_half_problem_shape() : args.problem_shape,
-      {ptr_A, stride_A, ptr_B, stride_B},
+      child_mainloop,
       {{args.epilogue.thread.alpha, 0.0f}, (typename ChildGemm::ElementC const*)ptr_C, stride_C, ptr_D, stride_D, (typename ChildGemm::ElementC const*)ptr_C2, stride_C2, ptr_D2, stride_D2},
       args.hw_info
     );
@@ -1933,6 +2026,49 @@ public:
     args_child.scheduler.max_swizzle_size = args.scheduler.max_swizzle_size;
 
     return args_child;
+  }
+
+  template <typename ChildArguments>
+  static void set_child_scales(Arguments const& args, ChildArguments& child_args,
+                               int level_1_idx, void* workspace_m0) {
+    if constexpr (requires { child_args.mainloop.ptr_SFA; child_args.mainloop.ptr_SFB; }) {
+      using ScaleConfig = typename CollectiveMainloop::ScaleConfig;
+      using AllPresums = typename ChildStrassenGemmM0::StrassenGroups::Group0::AllPresums;
+      int halfM = cute::get<0>(args.problem_shape) / 2;
+      int halfN = cute::get<1>(args.problem_shape) / 2;
+      int halfK = cute::get<2>(args.problem_shape) / 2;
+      auto half_shape = cute::make_shape(halfM, halfN, halfK, 1);
+      auto layout_sfa = ScaleConfig::tile_atom_to_shape_SFA(half_shape);
+      auto layout_sfb = ScaleConfig::tile_atom_to_shape_SFB(half_shape);
+      if (level_1_idx == 1 || level_1_idx == 6) {
+        auto coord = cute::make_coord(level_1_idx == 6 ? halfM : 0, halfK, 0);
+        child_args.mainloop.ptr_SFA = args.mainloop.ptr_SFA + args.mainloop.layout_SFA(coord);
+        layout_sfa = cute::make_layout(cute::shape(layout_sfa), cute::stride(args.mainloop.layout_SFA));
+      } else {
+        auto presum = level_1_idx == 2 ? MmaStrassen::APresums::S2 :
+          level_1_idx == 3 ? MmaStrassen::APresums::A02 :
+          level_1_idx == 4 ? MmaStrassen::APresums::S1 : MmaStrassen::APresums::A1S2;
+        auto packed_layout = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(4 * halfM, halfN, halfK, 1));
+        child_args.mainloop.ptr_SFA = ChildStrassenGemmM0::get_presum_a_scale_ptr(args, workspace_m0) +
+          packed_layout(cute::make_coord(AllPresums::indexAPresum(presum) * halfM, 0, 0));
+        layout_sfa = cute::make_layout(cute::shape(layout_sfa), cute::stride(packed_layout));
+      }
+      if (level_1_idx == 1 || level_1_idx == 5) {
+        auto coord = cute::make_coord(level_1_idx == 5 ? halfN : 0, halfK, 0);
+        child_args.mainloop.ptr_SFB = args.mainloop.ptr_SFB + args.mainloop.layout_SFB(coord);
+        layout_sfb = cute::make_layout(cute::shape(layout_sfb), cute::stride(args.mainloop.layout_SFB));
+      } else {
+        auto presum = level_1_idx == 2 ? MmaStrassen::BPresums::S3 :
+          level_1_idx == 3 ? MmaStrassen::BPresums::B31 :
+          level_1_idx == 4 ? MmaStrassen::BPresums::B10 : MmaStrassen::BPresums::S3B2;
+        auto packed_layout = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(halfM, halfN, 4 * halfK, 1));
+        child_args.mainloop.ptr_SFB = ChildStrassenGemmM0::get_presum_b_scale_ptr(args, workspace_m0) +
+          packed_layout(cute::make_coord(0, AllPresums::indexBPresum(presum) * halfK, 0));
+        layout_sfb = cute::make_layout(cute::shape(layout_sfb), cute::stride(packed_layout));
+      }
+      child_args.mainloop.layout_SFA = layout_sfa;
+      child_args.mainloop.layout_SFB = layout_sfb;
+    }
   }
 
   /// Determines whether the GEMM can execute the given problem.
@@ -2098,18 +2234,19 @@ public:
     const int halfM = M/2;
     const int halfN = N/2;
     const int halfK = K/2;
-    const bool is_fp16 = std::is_same<ElementA, cutlass::half_t>::value || std::is_same<ElementA, cutlass::bfloat16_t>::value;//TODO:Fix this
+    const bool is_fp16 = std::is_same<ElementD, cutlass::half_t>::value || std::is_same<ElementD, cutlass::bfloat16_t>::value;//TODO:Fix this
 
     {
       //m1 = a1@b2
-      auto ptr_A = args.mainloop.ptr_A + halfK; //TensorRefC ref_C = {}; TensorRefD ref_D = {};
-      auto ptr_B = args.mainloop.ptr_B + halfK*N;
+      auto ptr_A = args.mainloop.ptr_A + halfK*cute::get<1>(args.mainloop.dA); //TensorRefC ref_C = {}; TensorRefD ref_D = {};
+      auto ptr_B = args.mainloop.ptr_B + halfK*cute::get<1>(args.mainloop.dB);
       StrideC stride_m0l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
       auto ptr_m0l1 = postsum_m_ptr + (is_fp16)*halfM*halfN;
       args_m1 = to_child_arguments<ChildStrassenGemmM1>(args, args.mainloop.dA, ptr_A, args.mainloop.dB, ptr_B,
         stride_m0l1, ptr_m0l1, stride_m0l1, nullptr,
         args.epilogue.dD, args.epilogue.ptr_D, args.epilogue.dD, nullptr,
         1, true);
+      set_child_scales(args, args_m1, 1, workspace_m0);
       args_m1.epilogue.thread.beta = 1;
 
       err = child_strassen_gemm_m1.initialize(args_m1, swizzles, (void*)workspace_m1, stream);
@@ -2124,7 +2261,7 @@ public:
       auto stride_S3 = cutlass::make_cute_packed_stride(StrideB{}, {halfN, halfK, 1});
 
       //m2 is stored at [1]
-      auto ptr_m2l1 = (UseTMAReduce) ? /*m2 at C1*/ args.epilogue.ptr_D + halfN : /*m2 at [1]*/postsum_m_ptr + (is_fp16+1)*halfM*halfN;
+      auto ptr_m2l1 = (UseTMAReduce) ? /*m2 at C1*/ args.epilogue.ptr_D + halfN*cute::get<1>(args.epilogue.dD) : /*m2 at [1]*/postsum_m_ptr + (is_fp16+1)*halfM*halfN;
 
       args_m2 = to_child_arguments<ChildStrassenGemmM2>(args, stride_S2, ptr_S2, stride_S3, ptr_S3,
                                                         stride_m0l1, ptr_m0l1,
@@ -2132,6 +2269,7 @@ public:
                                                         (UseTMAReduce) ? args.epilogue.dD : stride_m0l1, ptr_m2l1,
                                                         stride_m0l1, nullptr,
                                                         2, true);
+                                        set_child_scales(args, args_m2, 2, workspace_m0);
       args_m2.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m2.initialize(args_m2, swizzles, workspace_m2, stream);
       if (err != Status::kSuccess) return err;
@@ -2146,10 +2284,10 @@ public:
       auto ptr_B31 = presum_b_ptr + AllPresums::indexBPresum(MmaStrassen::BPresums::B31)*halfN*halfK;
       auto stride_B31 = cutlass::make_cute_packed_stride(StrideB{}, {halfN, halfK, 1});
 
-      auto ptr_m2l1 = (UseTMAReduce) ? /*m2 at C1*/args.epilogue.ptr_D + halfN: /*m2 at [1]*/postsum_m_ptr + (is_fp16+1)*halfM*halfN;
+      auto ptr_m2l1 = (UseTMAReduce) ? /*m2 at C1*/args.epilogue.ptr_D + halfN*cute::get<1>(args.epilogue.dD): /*m2 at [1]*/postsum_m_ptr + (is_fp16+1)*halfM*halfN;
       StrideC stride_m2l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
 
-      auto ptr_m3l1 = (UseTMAReduce) ? /*m3 at C3*/args.epilogue.ptr_D + halfN*M + halfN : /*m3 at [2]*/postsum_m_ptr + (is_fp16+2)*halfM*halfN;
+      auto ptr_m3l1 = (UseTMAReduce) ? /*m3 at C3*/args.epilogue.ptr_D + halfM*cute::get<0>(args.epilogue.dD) + halfN*cute::get<1>(args.epilogue.dD) : /*m3 at [2]*/postsum_m_ptr + (is_fp16+2)*halfM*halfN;
       StrideC stride_m3l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
 
       args_m3 = to_child_arguments<ChildStrassenGemmM3>(args, stride_A02, ptr_A02, stride_B31, ptr_B31,
@@ -2158,6 +2296,7 @@ public:
                                                         (UseTMAReduce) ? args.epilogue.dD : stride_m3l1, ptr_m3l1,
                                                         stride_m3l1, nullptr,
                                                         3, true);
+                                        set_child_scales(args, args_m3, 3, workspace_m0);
       args_m3.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m3.initialize(args_m3, swizzles, workspace_m3, stream);
       if (err != Status::kSuccess) return err;
@@ -2174,10 +2313,10 @@ public:
       auto ptr_m3l1 = (UseTMAReduce) ? nullptr : postsum_m_ptr + (is_fp16+2)*halfM*halfN;
       StrideC stride_m3l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
 
-      auto ptr_m4l1 = (UseTMAReduce) ? /*m4 adds to C1*/ args.epilogue.ptr_D + halfN : postsum_m_ptr + (is_fp16+3)*halfM*halfN;
+      auto ptr_m4l1 = (UseTMAReduce) ? /*m4 adds to C1*/ args.epilogue.ptr_D + halfN*cute::get<1>(args.epilogue.dD) : postsum_m_ptr + (is_fp16+3)*halfM*halfN;
       StrideC stride_m4l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
 
-      auto ptr_D11 = args.epilogue.ptr_D + halfM*N + halfN;
+      auto ptr_D11 = args.epilogue.ptr_D + halfM*cute::get<0>(args.epilogue.dD) + halfN*cute::get<1>(args.epilogue.dD);
 
       args_m4 = to_child_arguments<ChildStrassenGemmM4>(args, stride_S1, ptr_S1, stride_B10, ptr_B10,
                                                         stride_m3l1, ptr_m3l1,
@@ -2185,6 +2324,7 @@ public:
                                                         args.epilogue.dD, ptr_D11,
                                                         (UseTMAReduce) ? args.epilogue.dD : stride_m4l1, ptr_m4l1,
                                                         4, true);
+                                        set_child_scales(args, args_m4, 4, workspace_m0);
       if (!UseTMAReduce) args_m4.epilogue.thread.beta = 1;
       printf("2183\n");
       err = child_strassen_gemm_m4.initialize(args_m4, swizzles, workspace_m4, stream);
@@ -2197,7 +2337,7 @@ public:
       auto ptr_A1S2 = presum_a_ptr + AllPresums::indexAPresum(MmaStrassen::APresums::A1S2)*halfM*halfK;
       auto stride_A1S2 = cutlass::make_cute_packed_stride(StrideA{}, {halfM, halfK, 1});
 
-      auto ptr_B3 = args.mainloop.ptr_B + halfK*N + halfN;
+      auto ptr_B3 = args.mainloop.ptr_B + halfK*cute::get<1>(args.mainloop.dB) + halfN*cute::get<0>(args.mainloop.dB);
 
       auto ptr_m2l1 = (UseTMAReduce) ? nullptr : postsum_m_ptr + (is_fp16+1)*halfM*halfN;
       StrideC stride_m2l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
@@ -2205,7 +2345,7 @@ public:
       auto ptr_m4l1 = (UseTMAReduce) ? nullptr : postsum_m_ptr + (is_fp16+3)*halfM*halfN;
       StrideC stride_m4l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
 
-      auto ptr_D01 = args.epilogue.ptr_D + halfN;
+      auto ptr_D01 = args.epilogue.ptr_D + halfN*cute::get<1>(args.epilogue.dD);
 
       args_m5 = to_child_arguments<ChildStrassenGemmM5>(args, stride_A1S2, ptr_A1S2, args.mainloop.dB, ptr_B3,
                                                         stride_m2l1, ptr_m2l1,
@@ -2213,6 +2353,7 @@ public:
                                                         args.epilogue.dD, ptr_D01,
                                                         args.epilogue.dD, nullptr,
                                                         5, true);
+                                        set_child_scales(args, args_m5, 5, workspace_m0);
       if (!UseTMAReduce) args_m5.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m5.initialize(args_m5, swizzles, workspace_m5, stream);
       if (err != Status::kSuccess) return err;
@@ -2220,16 +2361,16 @@ public:
 
     {
       //m6 = a3@s3b2
-      auto ptr_A3 = args.mainloop.ptr_A + halfM*K + halfK;
+      auto ptr_A3 = args.mainloop.ptr_A + halfM*cute::get<0>(args.mainloop.dA) + halfK*cute::get<1>(args.mainloop.dA);
 
       auto ptr_S3B2 = presum_b_ptr + AllPresums::indexBPresum(MmaStrassen::BPresums::S3B2)*halfN*halfK;
       auto stride_S3B2 = cutlass::make_cute_packed_stride(StrideB{}, {halfN, halfK, 1});
 
       //m3 is stored at [2]
-      auto ptr_m3l1 = (UseTMAReduce) ? /*m3 at C3*/args.epilogue.ptr_D + halfM*N + halfN : /*m3 at [2]*/postsum_m_ptr + (is_fp16+2)*halfM*halfN;
+      auto ptr_m3l1 = (UseTMAReduce) ? /*m3 at C3*/args.epilogue.ptr_D + halfM*cute::get<0>(args.epilogue.dD) + halfN*cute::get<1>(args.epilogue.dD) : /*m3 at [2]*/postsum_m_ptr + (is_fp16+2)*halfM*halfN;
       StrideC stride_m3l1 = cutlass::make_cute_packed_stride(StrideC{}, {halfM, halfN, 1});
 
-      auto ptr_D10 = args.epilogue.ptr_D + halfM*N;
+      auto ptr_D10 = args.epilogue.ptr_D + halfM*cute::get<0>(args.epilogue.dD);
 
       args_m6 = to_child_arguments<ChildStrassenGemmM6>(args, args.mainloop.dA, ptr_A3, stride_S3B2, ptr_S3B2,
                                                         (UseTMAReduce) ? args.epilogue.dD : stride_m3l1, ptr_m3l1,
@@ -2237,6 +2378,7 @@ public:
                                                         args.epilogue.dD, ptr_D10,
                                                         args.epilogue.dD, nullptr,
                                                         6, true);
+                                        set_child_scales(args, args_m6, 6, workspace_m0);
       args_m6.epilogue.thread.alpha = -1;
       args_m6.epilogue.thread.beta = 1;
       err = child_strassen_gemm_m6.initialize(args_m6, swizzles, workspace_m6, stream);

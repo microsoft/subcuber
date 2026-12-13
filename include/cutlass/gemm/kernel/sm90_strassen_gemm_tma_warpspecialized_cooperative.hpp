@@ -147,8 +147,8 @@ public:
   // 1 stage ordered sequence between mainloop and epilogue producer load threads
   using LoadWarpOrderBarrier = cutlass::OrderedSequenceBarrier<1,2>;
   static constexpr bool UseM0M1MainloopStorageReuse = CollectiveMainloop::PresumStages == 4 &&
-                                                   ((StrassenMiGroup::hasM0() && (!cute::is_void_v<ElementC> || size<0>(typename CollectiveMainloop::PresumTileShapeA{}) > 2)) ||
-                                                    (StrassenMiGroup::hasM1() && (!cute::is_void_v<ElementC> || size<0>(typename CollectiveMainloop::PresumTileShapeB{}) > 2)));
+                                                   ((StrassenMiGroup::hasM0() && (!cute::is_void_v<ElementC> || cute::size(typename CollectiveMainloop::PresumTileShapeA{}) > 2*256)) ||
+                                                    (StrassenMiGroup::hasM1() && (!cute::is_void_v<ElementC> || cute::size(typename CollectiveMainloop::PresumTileShapeB{}) > 2*256)));
 
   using TileSchedulerPipeline = typename TileScheduler::Pipeline;
   using TileSchedulerPipelineState = typename TileSchedulerPipeline::PipelineState;
@@ -296,7 +296,22 @@ public:
 
     CUTLASS_HOST_DEVICE
     int get_stride_B(int idx = 0) const {
-      return get<1>(dB);
+      if constexpr (cute::is_constant<1, decltype(get<0>(dB))>::value) {
+        return get<1>(dB);
+      }
+      else {
+        return get<0>(dB);
+      }
+    }
+
+    CUTLASS_HOST_DEVICE
+    constexpr bool get_layout_B(int idx = 0) const {
+      if constexpr (cute::is_constant<1, decltype(get<0>(dB))>::value) {
+        return true; //true for RowMajor
+      }
+      else {
+        return false; //false for ColumnMajor
+      }
     }
 
     CUTLASS_HOST_DEVICE
@@ -306,7 +321,7 @@ public:
 
     CUTLASS_HOST_DEVICE
     int get_stride_MB(int idx = 0) const {
-      return get_problem_shape_n(idx)/2;
+      return get_layout_B() ? get_problem_shape_n(idx)/2 : get_problem_shape_k(idx)/2;
     }
 
     CUTLASS_HOST_DEVICE
@@ -363,7 +378,8 @@ public:
   // Convert to underlying arguments. In this case, a simple copy for the aliased type.
   static
   Params
-  to_underlying_arguments(Arguments const& args, ElementA* presum_m_a, ElementB* presum_m_b, ElementD* postsum_m, void* workspace) {
+  to_underlying_arguments(Arguments const& args, ElementA* presum_m_a, ElementB* presum_m_b, ElementD* postsum_m, void* workspace,
+                         void* presum_a_scale_workspace = nullptr, void* presum_b_scale_workspace = nullptr) {
     CUTLASS_TRACE_HOST("to_underlying_arguments():");
 
     auto problem_shape = args.problem_shape;
@@ -419,10 +435,20 @@ public:
       half_problem_shape_MNKL, TileShape{}, ClusterShape{}, hw_info, args.scheduler, scheduler_workspace, NumEpilogueSubTiles
       );
 
+    auto mainloop_params = [&]() {
+      if constexpr (requires { args.mainloop.ptr_SFA; args.mainloop.ptr_SFB; }) {
+        using ElementBlockScale = typename CollectiveMainloop::ElementBlockScale;
+        return CollectiveMainloop::to_underlying_arguments(args.problem_shape, presum_m_a, presum_m_b, args.mainloop, mainloop_workspace,
+          static_cast<ElementBlockScale*>(presum_a_scale_workspace), static_cast<ElementBlockScale*>(presum_b_scale_workspace));
+      } else {
+        return CollectiveMainloop::to_underlying_arguments(args.problem_shape, presum_m_a, presum_m_b, args.mainloop, mainloop_workspace);
+      }
+    }();
+
     return {
       args.mode,
       problem_shape,
-      CollectiveMainloop::to_underlying_arguments(args.problem_shape, presum_m_a, presum_m_b, args.mainloop, mainloop_workspace),
+      mainloop_params,
       CollectiveEpilogue::to_underlying_arguments(args.problem_shape, args.epilogue, const_cast<ElementA*>(args.mainloop.ptr_A), postsum_m, epilogue_workspace),
       hw_info,
       scheduler,
@@ -877,6 +903,8 @@ public:
       }
       else if (producer_warp_role == ProducerWarpRole::MainloopAux) {
         if constexpr (IsMainloopAuxiliaryLoadNeeded) {
+          constexpr bool is_fused_auxiliary_k_load = is_fused && !CollectiveMainloop::IsStrassenLayout &&
+                                                      !requires { params.mainloop.ptr_SFB; };
           while (work_tile_info.is_valid()) {
             if (!TileScheduler::valid_warpgroup_in_work_tile(work_tile_info)) {
               auto [next_work_tile_info, increment_pipe] = scheduler.fetch_next_work(work_tile_info);
@@ -890,24 +918,24 @@ public:
             auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
             auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
 
-            // Get the number of K tiles to compute for this work as well as the starting K tile offset of the work.
-            auto work_k_tile_count = TileScheduler::get_work_k_tile_count(work_tile_info, problem_shape_MNKL, blk_shape);
-            auto work_k_tile_start = TileScheduler::get_work_k_tile_start(work_tile_info);
-            auto k_tile_iter = cute::make_coord_iterator(idx2crd(work_k_tile_start, shape<3>(gA_mkl)), shape<3>(gA_mkl));
+            for (int load_sub_m_idx = 0; load_sub_m_idx < StrassenMiGroup::numMs(); ++load_sub_m_idx) {
+              auto load_k_tile_iter = cute::make_coord_iterator(shape<3>(gA_mkl));
+              load_k_tile_iter.coord += (is_fused_auxiliary_k_load && load_sub_m_idx == 1) ? k_tile_count : 0;
 
-            collective_mainloop.load_auxiliary(
-              params.mainloop,
-              mainloop_pipeline,
-              mainloop_pipe_producer_state,
-              load_inputs,
-              blk_coord,
-              k_tile_iter, work_k_tile_count,
-              lane_idx,
-              block_rank_in_cluster,
-              shared_storage.tensors.mainloop
-            );
-            // Update starting pipeline state for the next tile
-            mainloop_pipe_producer_state.advance(work_k_tile_count);
+              collective_mainloop.load_auxiliary(
+                params.mainloop,
+                mainloop_pipeline,
+                mainloop_pipe_producer_state,
+                (is_fused_auxiliary_k_load || load_sub_m_idx == 0) ? load_inputs :
+                  ((load_sub_m_idx == 1) ? load_inputs2 : load_inputs3),
+                blk_coord,
+                load_k_tile_iter, k_tile_count,
+                lane_idx,
+                block_rank_in_cluster,
+                shared_storage.tensors.mainloop
+              );
+              mainloop_pipe_producer_state.advance(k_tile_count);
+            }
 
             // Get next work tile
             auto [next_work_tile_info, increment_pipe] = scheduler.fetch_next_work(
@@ -933,7 +961,7 @@ public:
         CollectiveEpilogue collective_epilogue(params.epilogue, epilogue_tensors);
 
         while (work_tile_info.is_valid()) {
-          #pragma unroll (StrassenMiGroup::numMs())
+          #pragma unroll (StrassenMiGroup::numMs() > 0 ? StrassenMiGroup::numMs() : 1)
           for (int fused_mi = 0; fused_mi < StrassenMiGroup::numMs(); fused_mi++) {
             /**Only for ReuseMainloopEpilogueStorage **/
             auto epilogue_mainloop_state = mainloop_pipe_consumer_state;
